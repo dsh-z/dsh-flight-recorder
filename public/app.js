@@ -2481,7 +2481,7 @@
   /** runs 摘要签名：runId + status + eventCount + lastEventTime，用于 Sidecar 轮询时判断是否变化。 */
   function runsSignature(runs) {
     if (!Array.isArray(runs) || !runs.length) return 'empty';
-    return runs.map((r) => [r.runId, r.status, r.eventCount, r.lastEventTime, r.durationMs]
+    return runs.map((r) => [r.runId, r.status, r.eventCount, r.lastEventTime, r.durationMs, r.projectName]
       .map((v) => String(v == null ? '' : v)).join('~')).join('|');
   }
 

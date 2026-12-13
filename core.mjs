@@ -456,7 +456,10 @@ function loadRuns() {
   const aliases = loadProjectAliases();
   for (const r of runs) {
     r.rawProject = r.project;
-    if (aliases[r.rawProject]) r.project = aliases[r.rawProject];
+    if (aliases[r.rawProject]) {
+      r.project = aliases[r.rawProject];
+      r.projectName = aliases[r.rawProject];
+    }
   }
   runs.sort((a, b) => String(b.startTime || '').localeCompare(String(a.startTime || '')) || String(b.runId).localeCompare(String(a.runId)));
   return runs;
