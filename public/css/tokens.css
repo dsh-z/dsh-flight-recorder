@@ -1,0 +1,185 @@
+  /* ============================================================
+     DSH 飞行记录仪 · 视觉方案 C
+     浅色 = Apple.com 极简 Bento / 深色 = Apple Pro 液态玻璃
+     仅样式层调整：所有元素 ID 与 JS 业务逻辑保持不变
+     ============================================================ */
+  :root,
+  [data-theme="light"] {
+    color-scheme: light;
+    /* 画布与卡片 */
+    --dsh-bg: #F5F5F7;
+    --dsh-bg-glow: none;
+    --dsh-card: #FFFFFF;
+    --dsh-surface-2: #FBFBFD;
+    --dsh-glass: rgba(251, 251, 253, 0.80);
+    --dsh-glass-blur: 20px;
+    --dsh-card-border: rgba(0, 0, 0, 0.10);
+    --dsh-border: rgba(0, 0, 0, 0.10);
+    --dsh-border-strong: rgba(0, 0, 0, 0.20);
+    --dsh-shadow: 0 4px 20px rgba(0, 0, 0, 0.04);
+    --dsh-shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.04);
+    --dsh-shadow-md: 0 10px 30px rgba(0, 0, 0, 0.08);
+    /* 文字 */
+    --dsh-text: #1D1D1F;
+    --dsh-muted: #515154;
+    /* Apple 系统色 */
+    --dsh-blue: #0071E3;
+    --dsh-green: #34C759;
+    --dsh-amber: #FF9F0A;
+    --dsh-red: #FF3B30;
+    --dsh-purple: #AF52DE;
+    --dsh-cyan: #30B0C7;
+    --dsh-rose: #FF375F;
+    /* 可读文字色（浅底深字，保证对比度） */
+    --dsh-blue-ink: #0058B0;
+    --dsh-green-ink: #1E7B34;
+    --dsh-amber-ink: #955B00;
+    --dsh-red-ink: #C41E16;
+    --dsh-purple-ink: #7C2AA0;
+    --dsh-cyan-ink: #00697A;
+    /* 柔和底色 */
+    --dsh-blue-soft: rgba(0, 113, 227, 0.10);
+    --dsh-green-soft: rgba(52, 199, 89, 0.14);
+    --dsh-amber-soft: rgba(255, 159, 10, 0.16);
+    --dsh-red-soft: rgba(255, 59, 48, 0.10);
+    --dsh-purple-soft: rgba(175, 82, 222, 0.12);
+    --dsh-cyan-soft: rgba(48, 176, 199, 0.14);
+    /* 控件 */
+    --dsh-btn-bg: #FFFFFF;
+    --dsh-btn-hover: #F0F0F3;
+    --dsh-chip-bg: rgba(0, 0, 0, 0.035);
+    --dsh-seg-bg: rgba(0, 0, 0, 0.05);
+    --dsh-seg-hover: rgba(0, 0, 0, 0.04);
+    --dsh-seg-active-bg: #FFFFFF;
+    --dsh-hover: rgba(0, 113, 227, 0.06);
+    /* 代码 / Diff / 高亮 */
+    --dsh-code-bg: #F2F2F5;
+    --dsh-code-text: #1D1D1F;
+    --dsh-code-border: rgba(0, 0, 0, 0.08);
+    --dsh-add-bg: rgba(52, 199, 89, 0.14);
+    --dsh-add-text: #106B29;
+    --dsh-del-bg: rgba(255, 59, 48, 0.12);
+    --dsh-del-text: #A4120C;
+    --dsh-mark-bg: rgba(255, 159, 10, 0.30);
+    --dsh-mark-text: #6B3E00;
+    --dsh-scroll-thumb: rgba(0, 0, 0, 0.18);
+    --dsh-scroll-thumb-hover: rgba(0, 0, 0, 0.32);
+    /* 步骤卡 / 思考块 / 溢出菜单（全部 --dsh- 隔离，避免与宿主冲突） */
+    --dsh-menu-bg: rgba(251, 251, 253, 0.88);
+    --dsh-menu-border: rgba(0, 0, 0, 0.12);
+    --dsh-think-bg: rgba(175, 82, 222, 0.055);
+    --dsh-think-line: rgba(175, 82, 222, 0.55);
+    --dsh-step-hover: rgba(0, 113, 227, 0.05);
+    --dsh-statusbar: rgba(0, 0, 0, 0.12);
+    /* 模型统计：进度槽中性灰 / 彩条“其他”段 */
+    --dsh-ms-track: rgba(0, 0, 0, 0.10);
+    --dsh-ms-rest: #C3C8D2;
+  }
+
+  [data-theme="dark"] {
+    color-scheme: dark;
+    --dsh-bg: #0B0E14;
+    --dsh-bg-glow: radial-gradient(1200px 620px at 50% -12%, rgba(10, 132, 255, 0.08), rgba(10, 132, 255, 0) 70%);
+    --dsh-card: #141923;
+    --dsh-surface-2: #1A2130;
+    --dsh-glass: rgba(15, 19, 28, 0.92);
+    --dsh-glass-blur: 24px;
+    --dsh-card-border: rgba(255, 255, 255, 0.14);
+    --dsh-border: rgba(255, 255, 255, 0.14);
+    --dsh-border-strong: rgba(255, 255, 255, 0.26);
+    --dsh-shadow: 0 12px 40px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    --dsh-shadow-sm: 0 4px 16px rgba(0, 0, 0, 0.35);
+    --dsh-shadow-md: 0 14px 38px rgba(0, 0, 0, 0.55);
+    --dsh-text: #F5F7FA;
+    --dsh-muted: #B0B8C8;
+    --dsh-blue: #0A84FF;
+    --dsh-green: #30D158;
+    --dsh-amber: #FF9F0A;
+    --dsh-red: #FF453A;
+    --dsh-purple: #BF5AF2;
+    --dsh-cyan: #64D2FF;
+    --dsh-rose: #FF6482;
+    --dsh-blue-ink: #6BB6FF;
+    --dsh-green-ink: #5BE07C;
+    --dsh-amber-ink: #FFC163;
+    --dsh-red-ink: #FF8A80;
+    --dsh-purple-ink: #D9A1FF;
+    --dsh-cyan-ink: #8BE0F5;
+    --dsh-blue-soft: rgba(10, 132, 255, 0.16);
+    --dsh-green-soft: rgba(48, 209, 88, 0.16);
+    --dsh-amber-soft: rgba(255, 159, 10, 0.16);
+    --dsh-red-soft: rgba(255, 69, 58, 0.16);
+    --dsh-purple-soft: rgba(191, 90, 242, 0.16);
+    --dsh-cyan-soft: rgba(100, 210, 255, 0.14);
+    --dsh-btn-bg: rgba(255, 255, 255, 0.09);
+    --dsh-btn-hover: rgba(255, 255, 255, 0.16);
+    --dsh-chip-bg: rgba(255, 255, 255, 0.09);
+    --dsh-seg-bg: rgba(255, 255, 255, 0.09);
+    --dsh-seg-hover: rgba(255, 255, 255, 0.08);
+    --dsh-seg-active-bg: rgba(255, 255, 255, 0.22);
+    --dsh-hover: rgba(10, 132, 255, 0.12);
+    --dsh-code-bg: #090C12;
+    --dsh-code-text: #E5E9F0;
+    --dsh-code-border: rgba(255, 255, 255, 0.12);
+    --dsh-add-bg: rgba(48, 209, 88, 0.16);
+    --dsh-add-text: #6EE787;
+    --dsh-del-bg: rgba(255, 69, 58, 0.16);
+    --dsh-del-text: #FFA198;
+    --dsh-mark-bg: rgba(255, 159, 10, 0.28);
+    --dsh-mark-text: #FFD28A;
+    --dsh-scroll-thumb: rgba(255, 255, 255, 0.18);
+    --dsh-scroll-thumb-hover: rgba(255, 255, 255, 0.32);
+    --dsh-menu-bg: rgba(15, 19, 28, 0.94);
+    --dsh-menu-border: rgba(255, 255, 255, 0.16);
+    --dsh-think-bg: rgba(191, 90, 242, 0.075);
+    --dsh-think-line: rgba(191, 90, 242, 0.62);
+    --dsh-step-hover: rgba(10, 132, 255, 0.10);
+    --dsh-statusbar: rgba(255, 255, 255, 0.16);
+    /* 模型统计：进度槽中性灰 / 彩条“其他”段 */
+    --dsh-ms-track: rgba(255, 255, 255, 0.14);
+    --dsh-ms-rest: #4C5668;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background-color: var(--dsh-bg) !important;
+    background-image: var(--dsh-bg-glow) !important;
+    background-repeat: no-repeat !important;
+    background-attachment: fixed !important;
+    color: var(--dsh-text) !important;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    letter-spacing: -0.01em;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transition: background-color 0.35s cubic-bezier(0.16, 1, 0.3, 1), color 0.35s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  ::selection { background: var(--dsh-blue-soft); color: var(--dsh-text); }
+
+  button {
+    appearance: none;
+    -webkit-appearance: none;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    color: var(--dsh-text);
+    background: var(--dsh-btn-bg);
+    border: 1px solid var(--dsh-border);
+    border-radius: 980px;
+    padding: 5px 13px;
+    cursor: pointer;
+    transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  button:hover { background: var(--dsh-btn-hover); border-color: var(--dsh-border-strong); transform: translateY(-1px); }
+  button:active { transform: translateY(0) scale(0.98); }
+  button.active { background: var(--dsh-blue); border-color: var(--dsh-blue); color: #fff; box-shadow: 0 2px 10px var(--dsh-blue-soft); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; transform: none; box-shadow: none; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--dsh-blue); outline-offset: 2px; }
+

@@ -29,13 +29,17 @@ import {
   isValidRunId,
   invalidateRuns,
   takeRunsChanges,
+  resolvePublicAsset,
+  writeRuntimePointer,
+  getRunsReadHealth,
+  checkSystemHealth,
 } from './core.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = __dirname;
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const WATCH_SCRIPT = path.join(__dirname, 'run-dsh-watch.ps1');
 const POLL_MS = 500;
-
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
 
 /** 独立模式的 preload 占位：页面里的 /preload.js 在浏览器下拿到这一行空实现。 */
 const PRELOAD_STANDALONE = '// standalone mode\n';
@@ -195,15 +199,24 @@ async function resolveKillId(req, query) {
 }
 
 function serveStatic(req, res, urlPath) {
-  const rel = urlPath === '/' ? 'index.html' : decodeURIComponent(urlPath.replace(/^\/+/, ''));
-  const file = path.normalize(path.join(PUBLIC_DIR, rel));
-  if (!file.startsWith(PUBLIC_DIR) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('404 Not Found');
+  const resolved = resolvePublicAsset(PUBLIC_DIR, urlPath);
+  if (!resolved.ok) {
+    res.writeHead(resolved.status, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(resolved.error);
     return;
   }
-  res.writeHead(200, { 'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
-  fs.createReadStream(file).pipe(res);
+  const stream = fs.createReadStream(resolved.file);
+  stream.on('error', (err) => {
+    console.error('[static]', resolved.file, err.message);
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Internal Server Error');
+    } else {
+      res.destroy();
+    }
+  });
+  res.writeHead(200, { 'Content-Type': resolved.contentType, 'Cache-Control': 'no-cache' });
+  stream.pipe(res);
 }
 
 const clients = new Set();
@@ -303,6 +316,26 @@ const server = http.createServer((req, res) => {
       return;
     }
     if (urlPath === '/api/runs') { sendJson(res, 200, { runs: listRuns(), signature: dirSignature() }); return; }
+    if (urlPath === '/api/config') {
+      sendJson(res, 200, {
+        ok: true,
+        mode: 'standalone',
+        projectRoot: PROJECT_ROOT,
+        publicDir: PUBLIC_DIR,
+        watchScript: fs.existsSync(WATCH_SCRIPT) ? WATCH_SCRIPT : '',
+        runsHealth: getRunsReadHealth(),
+      });
+      return;
+    }
+    if (urlPath === '/api/health') {
+      checkSystemHealth().then((data) => {
+        sendJson(res, 200, data);
+      }).catch((err) => {
+        console.error('[health]', err && err.message || err);
+        if (!res.headersSent) sendJson(res, 500, { ok: false, error: '健康检查失败' }); else res.end();
+      });
+      return;
+    }
     if (urlPath === '/api/stream') { handleStream(req, res); return; }
     // ---- 事件：新式 /api/run/events?id=，旧式 /api/runs/:id/events ----
     if (urlPath === '/api/run/events') {
@@ -342,5 +375,10 @@ server.on('error', (err) => {
 server.listen(port, '127.0.0.1', () => {
   console.log(`DSH 飞行记录仪服务已启动：http://127.0.0.1:${port}`);
   console.log(`日志目录：${RUNS_DIR}`);
+  writeRuntimePointer({
+    projectRoot: PROJECT_ROOT,
+    publicDir: PUBLIC_DIR,
+    watchScript: fs.existsSync(WATCH_SCRIPT) ? WATCH_SCRIPT : '',
+  });
   if (!fs.existsSync(path.join(PUBLIC_DIR, 'index.html'))) console.warn('提示：public/index.html 不存在，前端尚未就绪。');
 });

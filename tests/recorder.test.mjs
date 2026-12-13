@@ -1,0 +1,629 @@
+// tests/recorder.test.mjs — DSH 飞行记录仪端到端回归测试（零第三方依赖，仅 Node 内置模块）
+// 覆盖：静态资源安全边界 / 前端 ESM 依赖图 / core 数据层隔离闭环 / 双端路由一致性 /
+//       健康检查容错与假网关 / server.mjs 真实 HTTP 冒烟。
+// 铁律：Test 3 与 Test 6 一律把 USERPROFILE、HOME 指向临时目录，绝不读写用户真实 ~/.dsh-runs。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  listPublicAssets,
+  resolvePublicAsset,
+  readPublicAsset,
+  checkSystemHealth,
+} from '../core.mjs';
+
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.dirname(TESTS_DIR);
+const PUBLIC_DIR = path.join(ROOT, 'public');
+const CORE_FILE = path.join(ROOT, 'core.mjs');
+const SERVER_FILE = path.join(ROOT, 'server.mjs');
+const PLUGIN_SIDECAR = 'C:\\Users\\30201\\.gemini\\config\\plugins\\dsh-flight-recorder\\sidecars\\monitor\\sidecar.mjs';
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function rmrf(dir) {
+  if (!dir) return;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch { /* 临时目录清理失败不影响断言 */ }
+}
+
+/** 隔离 HOME / USERPROFILE 的子进程环境：Linux 看 HOME，Windows 看 USERPROFILE。 */
+function isolatedEnv(homeDir) {
+  return { ...process.env, USERPROFILE: homeDir, HOME: homeDir };
+}
+
+/** 收集子进程 stdout/stderr 并等待退出；超时则强杀，避免残留。 */
+function collectChild(child, timeoutMs) {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk) => { stdout += chunk; });
+    child.stderr?.on('data', (chunk) => { stderr += chunk; });
+    const timer = setTimeout(() => {
+      if (settled) return;
+      try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
+    }, timeoutMs);
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code: null, signal: null, stdout, stderr: stderr + '\n' + err.message });
+    });
+    child.once('exit', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, signal, stdout, stderr });
+    });
+  });
+}
+
+/** 干净关闭子进程：先 SIGKILL；Windows 下兜底 taskkill /T /F 清进程树。 */
+async function stopChild(child) {
+  if (!child || child.exitCode !== null) return;
+  try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
+  const exited = await Promise.race([
+    new Promise((resolve) => child.once('exit', () => resolve(true))),
+    delay(3000).then(() => false),
+  ]);
+  if (!exited && process.platform === 'win32' && child.pid) {
+    spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+  }
+}
+
+function listenOnRandomPort(server) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+  });
+}
+
+function closeServer(server) {
+  return new Promise((resolve) => {
+    if (!server || !server.listening) { resolve(); return; }
+    server.close(() => resolve());
+  });
+}
+
+async function getFreePort() {
+  const probe = http.createServer();
+  const port = await listenOnRandomPort(probe);
+  await closeServer(probe);
+  return port;
+}
+
+async function httpGet(url) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+  const body = await res.text();
+  return { status: res.status, contentType: String(res.headers.get('content-type') || ''), body };
+}
+
+// ---------------------------------------------------------------------------
+// Test 1：静态资源清单与安全边界
+// ---------------------------------------------------------------------------
+test('Test 1：静态资源清单与安全边界', () => {
+  const assets = listPublicAssets(PUBLIC_DIR);
+  for (const expected of ['/index.html', '/css/tokens.css', '/js/main.js', '/js/features/health.js']) {
+    assert.ok(assets.includes(expected), `静态清单缺少 ${expected}`);
+  }
+
+  const rootAsset = resolvePublicAsset(PUBLIC_DIR, '/');
+  assert.equal(rootAsset.ok, true, '根路径应命中 index.html');
+  assert.equal(path.basename(rootAsset.file), 'index.html');
+
+  const malformed = resolvePublicAsset(PUBLIC_DIR, '/%E0%A4%A');
+  assert.equal(malformed.status, 400, '非法百分号编码应返回 400');
+
+  const traversal = resolvePublicAsset(PUBLIC_DIR, '/../core.mjs');
+  assert.equal(traversal.status, 403, '目录穿越必须被拒绝为 403');
+
+  // 同前缀兄弟目录：public2 不能被 startsWith(base) 误判为 public 的子路径。
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-recorder-static-'));
+  try {
+    const publicA = path.join(tempRoot, 'public');
+    const publicB = path.join(tempRoot, 'public2');
+    fs.mkdirSync(publicA, { recursive: true });
+    fs.mkdirSync(publicB, { recursive: true });
+    fs.writeFileSync(path.join(publicA, 'index.html'), '<html></html>');
+    fs.writeFileSync(path.join(publicB, 'secret.js'), 'secret');
+    const sibling = resolvePublicAsset(publicA, '/../public2/secret.js');
+    assert.equal(sibling.ok, false);
+    assert.equal(sibling.status, 403, '同前缀兄弟目录越权必须返回 403');
+  } finally {
+    rmrf(tempRoot);
+  }
+
+  const missing = readPublicAsset(PUBLIC_DIR, '/missing-file.js');
+  assert.equal(missing.ok, false);
+  assert.equal(missing.status, 404);
+});
+
+// ---------------------------------------------------------------------------
+// Test 2：前端 ESM 依赖图与 HTML 一致性
+// ---------------------------------------------------------------------------
+function walkJsFiles(dir, out = []) {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) walkJsFiles(full, out);
+    else if (ent.isFile() && ent.name.endsWith('.js')) out.push(path.resolve(full));
+  }
+  return out;
+}
+
+/** 解析单文件 import / export：只识别行首声明，避免注释与字符串误报。 */
+function parseModule(absFile) {
+  const src = fs.readFileSync(absFile, 'utf8');
+  const exports = new Set();
+  const imports = [];
+
+  for (const m of src.matchAll(/^[ \t]*export\s+(?:async\s+)?(?:function|class)\s+([A-Za-z_$][\w$]*)/gm)) {
+    exports.add(m[1]);
+  }
+  for (const m of src.matchAll(/^[ \t]*export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)/gm)) {
+    exports.add(m[1]);
+  }
+  for (const m of src.matchAll(/^[ \t]*export\s*\{([\s\S]*?)\}\s*;?/gm)) {
+    for (const part of m[1].split(',')) {
+      const token = part.trim();
+      if (!token) continue;
+      const alias = token.match(/^[A-Za-z_$][\w$]*\s+as\s+([A-Za-z_$][\w$]*)$/);
+      exports.add(alias ? alias[1] : token);
+    }
+  }
+  if (/^[ \t]*export\s+default\b/m.test(src)) exports.add('default');
+
+  const importRe = /^[ \t]*import\s+([\s\S]*?)\s+from\s+(['"])([^'"]+)\2\s*;?/gm;
+  for (const m of src.matchAll(importRe)) {
+    imports.push({ spec: m[3], names: parseImportNames(m[1]), line: lineOf(src, m.index) });
+  }
+  const sideEffectRe = /^[ \t]*import\s+(['"])([^'"]+)\1\s*;?/gm;
+  for (const m of src.matchAll(sideEffectRe)) {
+    imports.push({ spec: m[2], names: [], line: lineOf(src, m.index) });
+  }
+
+  return { absFile, exports, imports };
+}
+
+function lineOf(src, index) {
+  return src.slice(0, index).split('\n').length;
+}
+
+function parseImportNames(clause) {
+  let rest = clause.trim();
+  const names = [];
+  const defaultMatch = rest.match(/^([A-Za-z_$][\w$]*)(?:\s*,\s*|\s*$)/);
+  if (defaultMatch) {
+    names.push('default');
+    rest = rest.slice(defaultMatch[0].length).trim();
+  }
+  if (/^\*\s+as\s+[A-Za-z_$][\w$]*/.test(rest)) names.push('*');
+  const braces = rest.match(/\{([\s\S]*?)\}/);
+  if (!braces) return names;
+  for (const part of braces[1].split(',')) {
+    const token = part.trim();
+    if (!token) continue;
+    const m = token.match(/^([A-Za-z_$][\w$]*)(?:\s+as\s+[A-Za-z_$][\w$]*)?$/);
+    if (m) names.push(m[1]);
+  }
+  return names;
+}
+
+test('Test 2：前端 ESM 依赖图与 HTML 一致性', () => {
+  const files = walkJsFiles(path.join(PUBLIC_DIR, 'js'));
+  assert.ok(files.length > 0, 'public/js 下应存在 JS 文件');
+
+  const modules = new Map();
+  for (const file of files) modules.set(file, parseModule(file));
+  assert.equal(modules.size, files.length);
+
+  const unresolved = [];
+  const missingExports = [];
+  const graph = new Map();
+
+  for (const [absFile, mod] of modules) {
+    const deps = [];
+    for (const imp of mod.imports) {
+      const where = `${path.relative(ROOT, absFile)}:${imp.line}`;
+      if (!imp.spec.startsWith('./') && !imp.spec.startsWith('../')) {
+        unresolved.push(`${where} 非相对导入：${imp.spec}`);
+        continue;
+      }
+      const target = path.resolve(path.dirname(absFile), imp.spec);
+      const targetModule = modules.get(target);
+      if (!targetModule) {
+        unresolved.push(`${where} 未解析：${imp.spec}`);
+        continue;
+      }
+      for (const name of imp.names) {
+        if (name === '*') continue;
+        if (!targetModule.exports.has(name)) {
+          missingExports.push(`${where} 从 ${imp.spec} 导入不存在的导出：${name}`);
+        }
+      }
+      if (!deps.includes(target)) deps.push(target);
+    }
+    graph.set(absFile, deps);
+  }
+
+  assert.deepEqual(unresolved, [], `存在未解析导入路径：\n${unresolved.join('\n')}`);
+  assert.deepEqual(missingExports, [], `存在缺失导出：\n${missingExports.join('\n')}`);
+
+  const color = new Map();
+  const stack = [];
+  const cycles = [];
+  const rel = (file) => path.relative(ROOT, file).replace(/\\/g, '/');
+  function dfs(node) {
+    color.set(node, 1);
+    stack.push(node);
+    for (const dep of graph.get(node) || []) {
+      const state = color.get(dep) || 0;
+      if (state === 1) {
+        const start = stack.indexOf(dep);
+        cycles.push([...stack.slice(start), dep].map(rel).join(' -> '));
+      } else if (state === 0) {
+        dfs(dep);
+      }
+    }
+    stack.pop();
+    color.set(node, 2);
+  }
+  for (const file of graph.keys()) if (!color.has(file)) dfs(file);
+  assert.equal(cycles.length, 0, `依赖图存在环：\n${cycles.join('\n')}`);
+
+  const html = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
+  const cssRefs = [];
+  for (const m of html.matchAll(/<link\b[^>]*>/g)) {
+    if (!/\brel=["']stylesheet["']/.test(m[0])) continue;
+    const href = m[0].match(/\bhref=["']([^"']+)["']/);
+    if (href && href[1].endsWith('.css')) cssRefs.push(href[1]);
+  }
+  assert.deepEqual(cssRefs, [
+    '/css/tokens.css',
+    '/css/shell.css',
+    '/css/detail.css',
+    '/css/views.css',
+    '/css/responsive-motion.css',
+    '/css/features.css',
+  ], 'index.html 必须按序引入 6 个样式表且 tokens.css 在首');
+  assert.equal(cssRefs.length, 6);
+  assert.equal(cssRefs[0], '/css/tokens.css');
+
+  const moduleScript = /<script\b[^>]*\btype=["']module["'][^>]*\bsrc=["']\/js\/main\.js["'][^>]*>/.test(html);
+  assert.equal(moduleScript, true, 'index.html 必须引入 <script type="module" src="/js/main.js">');
+  for (const forbidden of ['/styles.css', '/app.js', '/features.js']) {
+    assert.equal(html.includes(forbidden), false, `index.html 不得引用旧路径 ${forbidden}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Test 3：核心数据层隔离闭环（子进程隔离 USERPROFILE / HOME）
+// ---------------------------------------------------------------------------
+const CORE_CHILD_CODE = `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const core = await import(pathToFileURL(process.env.DSH_CORE_FILE).href);
+const RUNS_DIR = core.RUNS_DIR;
+assert.equal(RUNS_DIR, process.env.DSH_EXPECTED_RUNS_DIR, 'RUNS_DIR 必须隔离到临时目录');
+
+const runs = core.listRuns();
+assert.equal(runs.length, 2, 'listRuns 应读取 2 条夹具');
+const doneRun = runs.find((r) => r.runId === 'run-done-001');
+const runningRun = runs.find((r) => r.runId === 'run-running-001');
+assert.ok(doneRun, '缺少 done 夹具');
+assert.ok(runningRun, '缺少 running 夹具');
+assert.equal(doneRun.status, 'done');
+assert.equal(runningRun.status, 'running');
+
+const renamed = core.renameProjectWithStatus({ from: 'FixtureProj', to: 'RenamedProj' });
+assert.equal(renamed.status, 200, 'rename 应返回 200');
+assert.equal(renamed.body.project, 'RenamedProj');
+assert.equal(core.listRuns().every((r) => r.project === 'RenamedProj'), true, '重命名应生效');
+
+const runningMeta = path.join(RUNS_DIR, 'run-running-001.meta.json');
+const runningJsonl = path.join(RUNS_DIR, 'run-running-001.jsonl');
+const doneMeta = path.join(RUNS_DIR, 'run-done-001.meta.json');
+const doneJsonl = path.join(RUNS_DIR, 'run-done-001.jsonl');
+
+const refused = core.deleteRunWithStatus({ id: 'run-running-001' });
+assert.equal(refused.status, 409, 'running 删除应返回 409');
+assert.ok(fs.existsSync(runningMeta) && fs.existsSync(runningJsonl), '409 后 running 文件必须保留');
+
+const deleted = core.deleteRunWithStatus({ id: 'run-done-001' });
+assert.equal(deleted.status, 200, 'done 删除应返回 200');
+assert.equal(deleted.body.deletedFiles, 2, 'done 应双删 meta 与 jsonl');
+assert.equal(fs.existsSync(doneMeta), false);
+assert.equal(fs.existsSync(doneJsonl), false);
+
+const cleaned = core.cleanupRunsWithStatus({ mode: 'keep_latest', keep: 0 });
+assert.equal(cleaned.status, 200, 'cleanup 应返回 200');
+assert.equal(cleaned.body.remainingCount, 1, 'cleanup 后只剩 running');
+assert.equal(cleaned.meta.deletedCount, 0, 'keep_latest 不得删除 running');
+assert.ok(fs.existsSync(runningMeta) && fs.existsSync(runningJsonl), 'cleanup 后 running 文件必须保留');
+
+const blocks = core.readRecentGatewayBlocks(5);
+assert.equal(blocks.length, 3, '应读取 3 条网关拦截');
+assert.deepEqual(blocks.map((b) => b.ts), [
+  '2026-01-01T00:00:03.000Z',
+  '2026-01-01T00:00:02.000Z',
+  '2026-01-01T00:00:01.000Z',
+], '网关拦截必须逆序（最新在前）');
+assert.deepEqual(blocks.map((b) => b.reason), ['third', 'second', 'first']);
+
+console.log('__RESULT__' + JSON.stringify({
+  runsDir: RUNS_DIR,
+  listed: runs.map((r) => ({ runId: r.runId, status: r.status })),
+  renameStatus: renamed.status,
+  refusedStatus: refused.status,
+  deletedStatus: deleted.status,
+  deletedFiles: deleted.body.deletedFiles,
+  cleanupStatus: cleaned.status,
+  cleanupDeleted: cleaned.meta.deletedCount,
+  remainingCount: cleaned.body.remainingCount,
+  gatewayOrder: blocks.map((b) => b.ts),
+  runningStillPresent: fs.existsSync(runningMeta) && fs.existsSync(runningJsonl),
+}));
+`;
+
+test('Test 3：核心数据层隔离闭环', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-recorder-core-'));
+  const runsDir = path.join(tempRoot, '.dsh-runs');
+  let child = null;
+  try {
+    fs.mkdirSync(runsDir, { recursive: true });
+    const now = Date.now();
+    const doneMeta = {
+      runId: 'run-done-001',
+      status: 'done',
+      startTime: new Date(now - 120000).toISOString(),
+      endTime: new Date(now - 60000).toISOString(),
+      durationMs: 60000,
+      exitCode: 0,
+      project: 'FixtureProj',
+      workDir: path.join(tempRoot, 'workspace'),
+      model: 'deepseek-v4.1-flash',
+      title: 'Done fixture',
+    };
+    const runningMeta = {
+      runId: 'run-running-001',
+      status: 'running',
+      startTime: new Date(now - 2000).toISOString(),
+      pid: process.pid,
+      project: 'FixtureProj',
+      workDir: path.join(tempRoot, 'workspace'),
+      model: 'deepseek-v4.1-flash',
+      title: 'Running fixture',
+    };
+    fs.writeFileSync(path.join(runsDir, 'run-done-001.meta.json'), JSON.stringify(doneMeta, null, 2));
+    fs.writeFileSync(
+      path.join(runsDir, 'run-done-001.jsonl'),
+      JSON.stringify({ type: 'turn_start', ts: new Date(now - 70000).toISOString() }) + '\n' +
+      JSON.stringify({ type: 'turn_end', ts: new Date(now - 61000).toISOString() }) + '\n',
+    );
+    fs.writeFileSync(path.join(runsDir, 'run-running-001.meta.json'), JSON.stringify(runningMeta, null, 2));
+    fs.writeFileSync(
+      path.join(runsDir, 'run-running-001.jsonl'),
+      JSON.stringify({ type: 'turn_start', ts: new Date(now - 1000).toISOString() }) + '\n',
+    );
+    const gatewayBlocks = [
+      { ts: '2026-01-01T00:00:01.000Z', kind: 'gateway_block', reason: 'first', model: 'm1', provider: 'magpie' },
+      { ts: '2026-01-01T00:00:02.000Z', kind: 'gateway_block', reason: 'second', model: 'm2', provider: 'magpie' },
+      { ts: '2026-01-01T00:00:03.000Z', kind: 'gateway_block', reason: 'third', model: 'm3', provider: 'magpie' },
+    ];
+    fs.writeFileSync(
+      path.join(runsDir, 'gateway-blocks.jsonl'),
+      gatewayBlocks.map((b) => JSON.stringify(b)).join('\n') + '\n',
+    );
+
+    child = spawn(process.execPath, ['--input-type=module', '-e', CORE_CHILD_CODE], {
+      cwd: ROOT,
+      env: {
+        ...isolatedEnv(tempRoot),
+        DSH_CORE_FILE: CORE_FILE,
+        DSH_EXPECTED_RUNS_DIR: runsDir,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const run = await collectChild(child, 60000);
+    assert.equal(run.code, 0, `core 子进程失败 code=${run.code} signal=${run.signal}\n${run.stderr}`);
+    assert.equal(run.stderr.includes('AssertionError'), false, `core 子进程断言失败：\n${run.stderr}`);
+
+    const marker = run.stdout.split(/\r?\n/).find((line) => line.startsWith('__RESULT__'));
+    assert.ok(marker, `未找到子进程结果标记，stdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
+    const result = JSON.parse(marker.slice('__RESULT__'.length));
+    assert.equal(result.runsDir, runsDir, 'RUNS_DIR 必须落在临时目录');
+    assert.equal(result.runsDir.startsWith(os.tmpdir()), true);
+    // listRuns 按 startTime 倒序：running 夹具更新，因此排在 done 之前。
+    assert.deepEqual(result.listed, [
+      { runId: 'run-running-001', status: 'running' },
+      { runId: 'run-done-001', status: 'done' },
+    ]);
+    assert.equal(result.renameStatus, 200);
+    assert.equal(result.refusedStatus, 409);
+    assert.equal(result.deletedStatus, 200);
+    assert.equal(result.deletedFiles, 2);
+    assert.equal(result.cleanupStatus, 200);
+    assert.equal(result.cleanupDeleted, 0);
+    assert.equal(result.remainingCount, 1);
+    assert.equal(result.runningStillPresent, true);
+    assert.deepEqual(result.gatewayOrder, [
+      '2026-01-01T00:00:03.000Z',
+      '2026-01-01T00:00:02.000Z',
+      '2026-01-01T00:00:01.000Z',
+    ]);
+  } finally {
+    await stopChild(child);
+    rmrf(tempRoot);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Test 4：双端路由表一致性
+// ---------------------------------------------------------------------------
+test('Test 4：双端路由表一致性', () => {
+  const routes = [
+    '/api/runs',
+    '/api/run/events',
+    '/api/run/kill',
+    '/api/runs/cleanup',
+    '/api/projects/rename',
+    '/api/run/delete',
+    '/api/projects/delete',
+    '/api/config',
+    '/api/health',
+  ];
+  const serverSrc = fs.readFileSync(SERVER_FILE, 'utf8');
+  for (const route of routes) {
+    assert.ok(serverSrc.includes(route), `server.mjs 缺少路由 ${route}`);
+  }
+
+  if (fs.existsSync(PLUGIN_SIDECAR)) {
+    const sidecarSrc = fs.readFileSync(PLUGIN_SIDECAR, 'utf8');
+    for (const route of routes) {
+      assert.ok(sidecarSrc.includes(route), `sidecar.mjs 缺少路由 ${route}`);
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Test 5：checkSystemHealth 容错与本地假网关模拟
+// ---------------------------------------------------------------------------
+test('Test 5：checkSystemHealth 容错与假网关', async () => {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ data: [{ id: 'mock-flash' }] }));
+  });
+  const deadProbe = http.createServer();
+  try {
+    const port = await listenOnRandomPort(server);
+    const health = await checkSystemHealth({
+      magpieUrl: `http://127.0.0.1:${port}/v1/models`,
+      timeoutMs: 2000,
+    });
+    assert.equal(health.magpie.reachable, true, '假网关应可达');
+    assert.equal(health.magpie.modelCount, 1);
+    assert.deepEqual(health.magpie.models, ['mock-flash']);
+    assert.equal(health.magpie.models[0], 'mock-flash');
+    assert.equal(health.magpie.error, '');
+
+    const deadPort = await listenOnRandomPort(deadProbe);
+    await closeServer(deadProbe);
+    let unreachable;
+    await assert.doesNotReject(async () => {
+      unreachable = await checkSystemHealth({
+        magpieUrl: `http://127.0.0.1:${deadPort}/v1/models`,
+        timeoutMs: 500,
+      });
+    }, '无服务端口不得抛异常');
+    assert.equal(unreachable.magpie.reachable, false);
+    assert.equal(typeof unreachable.magpie.error, 'string');
+    assert.equal(unreachable.ok, true);
+  } finally {
+    await closeServer(server);
+    await closeServer(deadProbe);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Test 6：server.mjs 真实 HTTP 端到端冒烟（隔离 USERPROFILE / HOME）
+// ---------------------------------------------------------------------------
+function waitForServerReady(child, port, timeoutMs = 20000) {
+  return new Promise((resolve, reject) => {
+    let stdout = '';
+    let stderr = '';
+    const needle = `http://127.0.0.1:${port}`;
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`服务未在 ${timeoutMs}ms 内就绪\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+    }, timeoutMs);
+    const onData = (chunk) => {
+      stdout += chunk;
+      if (stdout.includes(needle)) {
+        cleanup();
+        resolve();
+      }
+    };
+    const onErr = (chunk) => { stderr += chunk; };
+    const onExit = (code, signal) => {
+      cleanup();
+      reject(new Error(`服务提前退出 code=${code} signal=${signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+    };
+    function cleanup() {
+      clearTimeout(timer);
+      child.stdout?.off('data', onData);
+      child.stderr?.off('data', onErr);
+      child.off('exit', onExit);
+    }
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', onData);
+    child.stderr?.on('data', onErr);
+    child.once('exit', onExit);
+  });
+}
+
+test('Test 6：server.mjs 真实 HTTP 冒烟', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-recorder-server-'));
+  const runsDir = path.join(tempRoot, '.dsh-runs');
+  let child = null;
+  try {
+    const port = await getFreePort();
+    assert.ok(Number.isInteger(port) && port > 0);
+    child = spawn(process.execPath, [SERVER_FILE, '--port', String(port)], {
+      cwd: ROOT,
+      env: isolatedEnv(tempRoot),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    await waitForServerReady(child, port);
+    const base = `http://127.0.0.1:${port}`;
+
+    const index = await httpGet(`${base}/`);
+    assert.equal(index.status, 200);
+    assert.match(index.contentType, /text\/html/);
+    assert.ok(index.body.includes('DSH 飞行记录仪'));
+    assert.ok(index.body.includes('/js/main.js'));
+
+    const css = await httpGet(`${base}/css/tokens.css`);
+    assert.equal(css.status, 200);
+    assert.match(css.contentType, /text\/css/);
+    assert.ok(css.body.includes(':root'));
+
+    const js = await httpGet(`${base}/js/main.js`);
+    assert.equal(js.status, 200);
+    assert.match(js.contentType, /javascript/);
+    assert.ok(js.body.includes('import'));
+
+    const config = await httpGet(`${base}/api/config`);
+    assert.equal(config.status, 200);
+    const configJson = JSON.parse(config.body);
+    assert.equal(configJson.ok, true);
+    assert.equal(configJson.mode, 'standalone');
+    assert.equal(configJson.projectRoot, ROOT);
+    assert.equal(configJson.runsHealth.runsDir, runsDir, '/api/config 必须指向隔离运行目录');
+
+    const health = await httpGet(`${base}/api/health`);
+    assert.equal(health.status, 200);
+    const healthJson = JSON.parse(health.body);
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.runs.dir, runsDir, '/api/health 必须指向隔离运行目录');
+
+    const missing = await httpGet(`${base}/nonexistent.js`);
+    assert.equal(missing.status, 404);
+  } finally {
+    await stopChild(child);
+    rmrf(tempRoot);
+  }
+});

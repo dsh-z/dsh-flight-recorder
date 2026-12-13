@@ -16,7 +16,12 @@
     document.documentElement.setAttribute('data-theme', t === 'dark' ? 'dark' : 'light');
   })();
 </script>
-<link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/css/tokens.css">
+<link rel="stylesheet" href="/css/shell.css">
+<link rel="stylesheet" href="/css/detail.css">
+<link rel="stylesheet" href="/css/views.css">
+<link rel="stylesheet" href="/css/responsive-motion.css">
+<link rel="stylesheet" href="/css/features.css">
 </head>
 <body>
 
@@ -31,6 +36,7 @@
         <div class="stat" title="异常任务数"><span class="sdot err"></span><span class="slabel">异常</span><b id="cntError" class="c-err">0</b></div>
       </div>
       <span id="connText" class="conn-text">连接中…</span>
+      <button id="healthPill" class="health-pill is-loading" type="button" title="查看运行目录与 Magpie 网关健康诊断"><span class="hp-dot"></span><span class="hp-text">检测中</span><span class="hp-badge hidden" id="healthBadge"></span></button>
     </div>
     <div class="seg" id="viewSwitch">
       <button data-v="detail" class="active">详情</button>
@@ -144,13 +150,13 @@
       <div class="icon">🛫</div>
       <div>暂无任务记录</div>
       <div>使用 <code>dsh --json</code> 启动一次执行，或确认后端 <code>server.mjs</code> 正在运行并写入记录</div>
+      <div id="emptyHealthHint" class="empty-health-hint hidden"></div>
     </div>
   </section>
 </main>
 
 <div id="toast" class="toast"></div>
 
-<script src="/app.js"></script>
-<script src="/features.js"></script>
+<script type="module" src="/js/main.js"></script>
 </body>
 </html>

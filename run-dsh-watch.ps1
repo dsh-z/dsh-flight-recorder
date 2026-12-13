@@ -46,6 +46,26 @@ function JsonStr($V) {
     return '"' + $s + '"'
 }
 
+# Magpie 网关闸门拦截诊断：仅在 exit 53 前追加一行 JSON 到 gateway-blocks.jsonl，
+# 绝不创建 .meta.json / .jsonl 假任务；任何失败静默忽略，不影响退出码。
+function Write-GatewayBlock([string]$Reason) {
+    try {
+        [void][System.IO.Directory]::CreateDirectory($runsDir)
+        $blockModel = if ($Model -and $Model.Trim()) { $Model.Trim() } else { $effectiveModel }
+        $json = "{"
+        $json += '"ts":' + (JsonStr (Get-UtcIso (Get-Date)))
+        $json += ',"kind":"gateway_blocked"'
+        $json += ',"reason":' + (JsonStr $Reason)
+        $json += ',"provider":' + (JsonStr $effectiveProvider)
+        $json += ',"model":' + (JsonStr $blockModel)
+        $json += ',"title":' + (JsonStr $Title)
+        $json += ',"project":' + (JsonStr $Project)
+        $json += ',"exitCode":53'
+        $json += "}`n"
+        [System.IO.File]::AppendAllText((Join-Path $runsDir "gateway-blocks.jsonl"), $json, $utf8NoBom)
+    } catch { }
+}
+
 # 手工序列化，保证字段顺序在 PS 5.1 下稳定（ConvertTo-Json 会按字母序重排）
 function Write-Meta([hashtable]$Meta) {
     $json = New-Object System.Collections.Generic.List[string]
@@ -140,6 +160,7 @@ if ($effectiveProvider -eq "magpie") {
         }
     } catch {
         [Console]::Error.WriteLine("Magpie 本地网关 (127.0.0.1:3425) 未启动或不可达，已拦截本次派发。")
+        Write-GatewayBlock "connect_failed"
         exit 53
     }
     $gwData = $null
@@ -148,6 +169,7 @@ if ($effectiveProvider -eq "magpie") {
     }
     if ($null -eq $gwData) {
         [Console]::Error.WriteLine("Magpie 本地网关 (127.0.0.1:3425) 未启动或不可达，已拦截本次派发。")
+        Write-GatewayBlock "invalid_response"
         exit 53
     }
     if ($Model -and $Model.Trim()) {
@@ -155,6 +177,7 @@ if ($effectiveProvider -eq "magpie") {
         if ($null -ne $gwData.data) { $gwModels = @($gwData.data | ForEach-Object { [string]$_.id }) }
         if (-not ($gwModels -contains $Model.Trim())) {
             [Console]::Error.WriteLine("模型 '$Model' 不在当前 Magpie 网关可用列表中，已拦截本次派发。")
+            Write-GatewayBlock "model_not_listed"
             exit 53
         }
     }
@@ -162,6 +185,35 @@ if ($effectiveProvider -eq "magpie") {
 
 # ---- 初始化运行记录 ----
 [void][System.IO.Directory]::CreateDirectory($runsDir)
+
+# ---- 同步 runtime.json 指针（供 /api/config 等外部消费者定位项目路径）----
+# 容错写：任何异常仅吞掉，绝不阻塞任务派发；内容一致时跳过以免并发重复写。
+try {
+    $runtimePath = Join-Path $runsDir "runtime.json"
+    $watchPath = if ($PSCommandPath) { $PSCommandPath } else { Join-Path $PSScriptRoot "run-dsh-watch.ps1" }
+    $publicPath = Join-Path $PSScriptRoot "public"
+    $needWrite = $true
+    if (Test-Path -LiteralPath $runtimePath -PathType Leaf) {
+        $needWrite = $false
+        try {
+            $existingRt = [System.IO.File]::ReadAllText($runtimePath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+            if ([string]$existingRt.projectRoot -ne [string]$PSScriptRoot) { $needWrite = $true }
+            if ([string]$existingRt.watchScript -ne [string]$watchPath) { $needWrite = $true }
+        } catch {
+            $needWrite = $true
+        }
+    }
+    if ($needWrite) {
+        $rtLines = New-Object System.Collections.Generic.List[string]
+        $rtLines.Add('  "projectRoot": ' + (JsonStr $PSScriptRoot))
+        $rtLines.Add('  "publicDir": ' + (JsonStr $publicPath))
+        $rtLines.Add('  "watchScript": ' + (JsonStr $watchPath))
+        $rtLines.Add('  "updatedAt": ' + (JsonStr (Get-UtcIso (Get-Date))))
+        $rtText = "{`n" + ($rtLines -join ",`n") + "`n}`n"
+        [System.IO.File]::WriteAllText($runtimePath, $rtText, $utf8NoBom)
+    }
+} catch { }
+
 $runId = (Get-Date -Format "yyyyMMdd-HHmmss") + "-" + ([Guid]::NewGuid().ToString("N").Substring(0, 4))
 $jsonlPath = Join-Path $runsDir ($runId + ".jsonl")
 $sw = [System.Diagnostics.Stopwatch]::StartNew()

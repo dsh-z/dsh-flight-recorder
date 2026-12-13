@@ -10,10 +10,28 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import http from 'node:http';
 import { spawnSync } from 'node:child_process';
 
 /** 运行日志根目录：~/.dsh-runs */
 export const RUNS_DIR = path.join(os.homedir(), '.dsh-runs');
+/** 运行时指针文件：记录当前服务端的 projectRoot / publicDir / watchScript */
+export const RUNTIME_FILE = path.join(RUNS_DIR, 'runtime.json');
+/** 静态资源扩展名 -> Content-Type（静态清单与安全读取共用唯一映射） */
+export const STATIC_MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+};
+/** 静态资源中按文本（utf8）读取的扩展名 */
+const TEXT_EXTS = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg']);
+/** 最近一次 listMetaFiles() 读目录失败的健康信息；成功时清零 */
+let lastRunsReadError = null;
 /** 项目别名映射文件：rawProject -> 自定义项目名 */
 const ALIASES_FILE = path.join(RUNS_DIR, 'project-aliases.json');
 /** 无新事件超过该时长即判定 stalled（前端黄灯预警） */
@@ -49,8 +67,113 @@ function emptyUsageSummary() {
 
 function listMetaFiles() {
   let names = [];
-  try { names = fs.readdirSync(RUNS_DIR); } catch { return []; }
+  try {
+    names = fs.readdirSync(RUNS_DIR);
+    lastRunsReadError = null;
+  } catch (err) {
+    lastRunsReadError = {
+      code: (err && err.code) || 'ERR',
+      message: (err && err.message) || String(err),
+      at: new Date().toISOString(),
+    };
+    return [];
+  }
   return names.filter((n) => META_RE.test(n) && ID_RE.test(n) && !n.includes('..'));
+}
+
+/** 运行目录读取健康状态（供 /api/config 等诊断面暴露）。 */
+export function getRunsReadHealth() {
+  return {
+    runsDir: RUNS_DIR,
+    exists: fs.existsSync(RUNS_DIR),
+    lastError: lastRunsReadError,
+  };
+}
+
+/** 写入运行时指针文件；失败仅记录日志，绝不中断服务启动。 */
+export function writeRuntimePointer(info) {
+  const payload = info && typeof info === 'object' ? info : {};
+  try {
+    fs.mkdirSync(RUNS_DIR, { recursive: true });
+    fs.writeFileSync(
+      RUNTIME_FILE,
+      JSON.stringify({
+        projectRoot: String(payload.projectRoot || ''),
+        publicDir: String(payload.publicDir || ''),
+        watchScript: String(payload.watchScript || ''),
+        updatedAt: new Date().toISOString(),
+      }, null, 2),
+      { encoding: 'utf8' },
+    );
+    return true;
+  } catch (err) {
+    console.error('[runtime]', RUNTIME_FILE, (err && err.message) || String(err));
+    return false;
+  }
+}
+
+/** 递归列出 public 目录下的静态资源（跳过点开头目录与 node_modules），返回 POSIX URL 数组。 */
+export function listPublicAssets(publicDir) {
+  const base = path.resolve(publicDir);
+  const out = [];
+  const walk = (dir) => {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (err) { console.error('[static-list]', dir, (err && err.message) || String(err)); return; }
+    for (const ent of entries) {
+      const name = ent.name;
+      if (name.startsWith('.') || name === 'node_modules') continue;
+      const full = path.join(dir, name);
+      if (ent.isDirectory()) { walk(full); continue; }
+      if (!ent.isFile()) continue;
+      const ext = path.extname(name).toLowerCase();
+      if (!Object.prototype.hasOwnProperty.call(STATIC_MIME, ext)) continue;
+      out.push('/' + path.relative(base, full).split(path.sep).join('/'));
+    }
+  };
+  walk(base);
+  return out.sort();
+}
+
+/** 安全解析 public 下的 URL 路径：边界校验 + 存在性/文件类型判定。 */
+export function resolvePublicAsset(publicDir, urlPath) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(String(urlPath ?? ''));
+  } catch {
+    return { ok: false, status: 400, error: 'bad request' };
+  }
+  const rel = !decoded || decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
+  const base = path.resolve(publicDir);
+  const file = path.resolve(base, rel);
+  if (file !== base && !file.startsWith(base + path.sep)) {
+    return { ok: false, status: 403, error: 'forbidden' };
+  }
+  let st;
+  try {
+    st = fs.statSync(file);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { ok: false, status: 404, error: 'not found' };
+    return { ok: false, status: 500, error: 'internal error' };
+  }
+  if (!st.isFile()) return { ok: false, status: 404, error: 'not found' };
+  const ext = path.extname(file).toLowerCase();
+  return { ok: true, file, ext, contentType: STATIC_MIME[ext] || 'application/octet-stream' };
+}
+
+/** 读取静态资源：文本类返回字符串，其它返回 Buffer；失败带状态码与纯文本。 */
+export function readPublicAsset(publicDir, urlPath) {
+  const res = resolvePublicAsset(publicDir, urlPath);
+  if (!res.ok) {
+    return { ok: false, status: res.status, contentType: 'text/plain; charset=utf-8', body: res.error };
+  }
+  try {
+    const isText = TEXT_EXTS.has(res.ext);
+    const body = fs.readFileSync(res.file, isText ? 'utf8' : null);
+    return { ok: true, status: 200, contentType: res.contentType, body, file: res.file };
+  } catch (err) {
+    console.error('[static-read]', res.file, (err && err.message) || String(err));
+    return { ok: false, status: 500, contentType: 'text/plain; charset=utf-8', body: 'internal error' };
+  }
 }
 
 function metaFileOf(runId) {
@@ -679,10 +802,20 @@ function deleteRunFiles(item) {
   try { fresh = JSON.parse(readText(item.metaFile)); } catch { return false; }
   if (!fresh || typeof fresh !== 'object' || Array.isArray(fresh)) return false;
   if (fresh.status === 'running') return false;
-  let removed = 0;
-  if (unlinkRunFile(item.runId, '.meta.json')) removed++;
-  if (unlinkRunFile(item.runId, '.jsonl')) removed++;
-  return removed > 0;
+  // 先删 meta：抛错则保留 jsonl 并返回 false，避免留下“孤儿 jsonl”而无从察觉。
+  try {
+    unlinkRunFile(item.runId, '.meta.json');
+  } catch (err) {
+    console.error('[cleanup]', item.runId, '.meta.json', (err && err.message) || String(err));
+    return false;
+  }
+  // meta 已删除或本就不存在，再删 jsonl；其失败只记录，不影响单任务成功语义。
+  try {
+    unlinkRunFile(item.runId, '.jsonl');
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') console.error('[cleanup]', item.runId, '.jsonl', (err && err.message) || String(err));
+  }
+  return true;
 }
 
 /**
@@ -857,4 +990,191 @@ export function deleteProjectRunsWithStatus(payload) {
 
   invalidateRuns();
   return { status: 200, body: { ok: true, project: proj, deletedRuns, skippedRunning } };
+}
+
+/** Magpie 网关拦截诊断日志：run-dsh-watch.ps1 每次 exit 53 追加一行 JSON（无 .meta.json 假任务）。 */
+export const GATEWAY_BLOCKS_FILE = path.join(RUNS_DIR, 'gateway-blocks.jsonl');
+
+/**
+ * 读取最近的网关拦截记录（逆序，最新在前）。
+ * 文件不存在 / 读取失败 / 单行 JSON 非法时静默跳过，绝不抛异常。
+ */
+export function readRecentGatewayBlocks(limit = 5) {
+  const n = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 5;
+  let text = '';
+  try {
+    if (!fs.existsSync(GATEWAY_BLOCKS_FILE)) return [];
+    text = readText(GATEWAY_BLOCKS_FILE);
+  } catch (err) {
+    return [];
+  }
+  const lines = text.split(/\r?\n/);
+  const out = [];
+  for (let i = lines.length - 1; i >= 0 && out.length < n; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let obj;
+    try { obj = JSON.parse(line); } catch { continue; }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
+    out.push({
+      ts: String(obj.ts || ''),
+      kind: String(obj.kind || ''),
+      reason: String(obj.reason || ''),
+      model: String(obj.model || ''),
+      provider: String(obj.provider || ''),
+      title: String(obj.title || ''),
+      project: String(obj.project || ''),
+      exitCode: typeof obj.exitCode === 'number' ? obj.exitCode : 53,
+    });
+  }
+  return out;
+}
+
+/** 统计 gateway-blocks.jsonl 的非空行数；文件缺失或失败返回 0。 */
+function countGatewayBlocks() {
+  try {
+    if (!fs.existsSync(GATEWAY_BLOCKS_FILE)) return 0;
+    return readText(GATEWAY_BLOCKS_FILE)
+      .split(/\r?\n/)
+      .filter((line) => line.trim()).length;
+  } catch (err) {
+    return 0;
+  }
+}
+
+/**
+ * 系统健康诊断（GET /api/health 唯一数据源）：运行目录、Magpie 网关探测、网关拦截记录。
+ * 内部每一步均自带容错，整体绝不抛异常；网络探测默认 1500ms 超时。
+ */
+export async function checkSystemHealth(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const ts = new Date().toISOString();
+
+  let runsHealth;
+  try {
+    runsHealth = getRunsReadHealth();
+  } catch (err) {
+    runsHealth = {
+      runsDir: RUNS_DIR,
+      exists: false,
+      lastError: { code: (err && err.code) || 'ERR', message: (err && err.message) || String(err), at: ts },
+    };
+  }
+
+  let metaCount = 0;
+  let latestWriteAt = null;
+  try {
+    const metaFiles = listMetaFiles();
+    metaCount = metaFiles.length;
+    let latestMs = 0;
+    for (const name of metaFiles) {
+      try {
+        const st = fs.statSync(path.join(RUNS_DIR, name));
+        if (Number.isFinite(st.mtimeMs) && st.mtimeMs > latestMs) latestMs = st.mtimeMs;
+      } catch { /* 单文件失败跳过 */ }
+    }
+    latestWriteAt = latestMs > 0 ? toIso(latestMs) : null;
+  } catch (err) {
+    latestWriteAt = null;
+  }
+
+  let recentBlocks = [];
+  try { recentBlocks = readRecentGatewayBlocks(5); } catch { recentBlocks = []; }
+  const totalBlocks = countGatewayBlocks();
+
+  const magpieUrl = (typeof opts.magpieUrl === 'string' && opts.magpieUrl.trim())
+    ? opts.magpieUrl.trim()
+    : 'http://127.0.0.1:3425/v1/models';
+  const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0
+    ? Number(opts.timeoutMs)
+    : 1500;
+  const magpie = {
+    url: magpieUrl,
+    reachable: false,
+    statusCode: null,
+    latencyMs: 0,
+    modelCount: 0,
+    models: [],
+    error: '',
+  };
+  const startedAt = Date.now();
+  try {
+    const probe = await new Promise((resolve) => {
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      let req;
+      try {
+        req = http.get(magpieUrl, { timeout: timeoutMs }, (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            body += chunk;
+            if (body.length > 2 * 1024 * 1024) {
+              try { req.destroy(); } catch { /* ignore */ }
+              finish({ statusCode: res.statusCode || 0, body, error: 'response too large' });
+            }
+          });
+          res.on('end', () => finish({ statusCode: res.statusCode || 0, body, error: '' }));
+          res.on('error', (err) => finish({
+            statusCode: res.statusCode || 0,
+            body,
+            error: (err && err.message) || String(err),
+          }));
+        });
+      } catch (err) {
+        finish({ statusCode: null, body: '', error: (err && err.message) || String(err) });
+        return;
+      }
+      req.on('timeout', () => {
+        try { req.destroy(); } catch { /* ignore */ }
+        finish({ statusCode: null, body: '', error: `timeout after ${timeoutMs}ms` });
+      });
+      req.on('error', (err) => finish({
+        statusCode: null,
+        body: '',
+        error: (err && err.message) || String(err),
+      }));
+    });
+
+    magpie.statusCode = typeof probe.statusCode === 'number' ? probe.statusCode : null;
+    if (probe.statusCode === 200) {
+      let payload = null;
+      try { payload = JSON.parse(probe.body); } catch { payload = null; }
+      if (payload && Array.isArray(payload.data)) {
+        const models = payload.data
+          .map((m) => (m && typeof m.id === 'string' ? m.id : ''))
+          .filter(Boolean)
+          .slice(0, 40);
+        magpie.reachable = true;
+        magpie.modelCount = models.length;
+        magpie.models = models;
+        magpie.error = '';
+      } else {
+        magpie.error = 'invalid response: data[] missing';
+      }
+    } else {
+      magpie.error = probe.error || `HTTP ${probe.statusCode}`;
+    }
+  } catch (err) {
+    magpie.error = (err && err.message) || String(err);
+  }
+  magpie.latencyMs = Math.max(0, Date.now() - startedAt);
+
+  return {
+    ok: true,
+    ts,
+    runs: {
+      dir: runsHealth.runsDir,
+      exists: !!runsHealth.exists,
+      metaCount,
+      latestWriteAt,
+      lastError: runsHealth.lastError || null,
+    },
+    magpie,
+    gatewayBlocks: { total: totalBlocks, recent: recentBlocks },
+  };
 }

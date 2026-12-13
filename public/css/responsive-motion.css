@@ -1,0 +1,207 @@
+  /* ---------- 窄屏（Antigravity 右侧 Sidecar 面板 360px–560px） ---------- */
+  /* 「← 返回列表」仅在窄屏出现，宽屏始终隐藏 */
+  .mobile-detail-head { display: none; }
+
+  @media (max-width: 720px) {
+    /* 顶栏：44px 单行，绝不水平溢出；中间分段控制器换行到第二行 */
+    header { height: auto; min-height: 44px; padding: 5px 8px; }
+    .hdr-main {
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-areas: 'left right' 'mid mid';
+      gap: 5px 8px;
+    }
+    .hdr-left { grid-area: left; gap: 6px; }
+    .hdr-right { grid-area: right; }
+    .hdr-main > .seg { grid-area: mid; width: 100%; justify-content: space-between; }
+    .hdr-main > .seg button { flex: 1; }
+    .hdr-title { font-size: 12.5px; }
+    .conn-text { display: none; }
+    .lamp { width: 8px; height: 8px; }
+    .stats { gap: 3px; }
+    .stat { padding: 2px 6px; font-size: 10.5px; gap: 3px; }
+    .slabel { display: none; }
+    .seg { flex-shrink: 1; min-width: 0; }
+    .seg button { padding: 4px 8px; font-size: 11px; }
+    .icon-btn { width: 26px; height: 26px; min-width: 26px; }
+    .overflow-menu { min-width: 216px; }
+    .toggle { font-size: 11px; }
+
+    /* 主体：单栏切换（默认列表 → 点击任务后全宽详情） */
+    main { padding: 8px; gap: 8px; flex-direction: column; min-height: 0; }
+    aside, section { width: 100%; min-width: 0; flex: 1 1 auto; border-radius: 16px; }
+    body.mobile-detail-open aside { display: none !important; }
+    body:not(.mobile-detail-open) section { display: none !important; }
+    body.mobile-detail-open section { display: flex; }
+
+    .search-row { padding: 8px 8px 0; }
+    .filters { margin: 6px 8px 4px; }
+    #projectBar { margin: 6px 8px 0; }
+    #filterRow { margin: 6px 8px 4px; }
+    #groupBtn { padding: 3px 8px; font-size: 10.5px; }
+    .proj-group-head { font-size: 11px; padding: 4px 8px; }
+    #runList { padding: 2px 8px 10px; gap: 6px; }
+    .run { padding: 8px 9px 8px 12px; border-radius: 12px; }
+    .mobile-detail-head {
+      display: flex; align-items: center; gap: 8px; flex-shrink: 0;
+      padding: 6px 9px; border-bottom: 1px solid var(--dsh-border);
+      background: var(--dsh-chip-bg);
+    }
+    .mobile-detail-head #backToListBtn { font-weight: 600; }
+    .mobile-detail-title {
+      min-width: 0; flex: 1; text-align: right;
+      font-size: 11px; color: var(--dsh-muted);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+
+    /* 详情头部瘦身：窄屏进一步压缩，指标条可换行但不溢出 */
+    .meta { padding: 9px 10px 8px; gap: 5px; font-size: 11px; }
+    .meta-title { font-size: 12.5px; }
+    .meta-ops button { font-size: 10.5px; padding: 2px 7px; }
+    .meta-metrics { gap: 3px 5px; font-size: 10.5px; }
+    .mm-model { max-width: 132px; font-size: 10.5px; }
+    .mm-sep { display: none; }
+    .meta-drawer-grid { grid-template-columns: minmax(0, 1fr); gap: 2px; padding: 7px 9px; }
+    .md-row { padding: 1px 0; }
+    .timeline-bar { padding: 6px 8px; gap: 5px; }
+    .timeline-bar .spacer { display: none; }
+    #detailSwitch { flex-shrink: 0; max-width: 100%; }
+    #typeFilters { flex-wrap: wrap; }
+    #typeFilters button { padding: 3px 7px; font-size: 10.5px; }
+    #typeFilterLabel { display: none; }
+    #evSearch { width: 100%; flex: 1 1 100%; order: 9; }
+    #exportMdBtn, #killBtn { padding: 3px 9px; font-size: 11px; }
+    .hb-toggle { order: 8; font-size: 10.5px; padding: 2px 8px 2px 6px; }
+    #evCount { font-size: 10.5px; }
+    #timeline, #fileList { padding: 9px 8px; gap: 8px; }
+    .ev-card { padding: 8px 10px; border-radius: 12px; }
+    pre.raw { font-size: 10.5px; padding: 9px 10px; }
+    /* 步骤卡 / 思考块 / 回复块：窄屏收紧并允许摘要换行截断 */
+    .step { border-radius: 11px; }
+    .step-head { padding: 7px 9px 7px 8px; gap: 6px; }
+    .step-name { max-width: 34%; font-size: 11px; }
+    .step-sum { font-size: 10.5px; }
+    .step-status { font-size: 9.5px; padding: 1px 6px; }
+    .step-body { padding: 0 9px 8px 8px; }
+    .step-sec pre { font-size: 10.5px; padding: 7px 9px; }
+    .think { padding: 7px 10px 7px 11px; border-radius: 11px; }
+    .think-head { gap: 6px; flex-wrap: nowrap; min-width: 0; }
+    .think-chars { display: inline; }
+    .think-time { display: none; }
+    .think-body { font-size: 11px; }
+    .say { padding: 8px 11px; border-radius: 11px; }
+    .say-body { font-size: 11.5px; }
+    /* 并发时间轴：上下两层紧凑瀑布卡 —— 上层 2 行信息，下层 100% 宽度时间条 */
+    #swimlane { padding: 10px 8px; }
+    .sw-inner { min-width: 0; gap: 8px; }
+    .sw-head b { font-size: 13px; }
+    .sw-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+    .sw-kpi { padding: 7px 9px 8px; border-radius: 12px; }
+    .sw-kpi-value { font-size: 14px; }
+    .sw-card { border-radius: 14px; }
+    .sw-axis { grid-template-columns: minmax(0, 1fr); gap: 0; padding: 6px 10px; border-radius: 13px 13px 0 0; }
+    .sw-axis-l { display: none; }
+    .sw-row { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 9px 10px; }
+    .sw-card > .sw-row:last-child { border-radius: 0 0 13px 13px; }
+    .sw-track { height: 24px; }
+    .meta-err { margin: 8px 10px 0; }
+    .toast { max-width: calc(100vw - 24px); font-size: 11px; bottom: 16px; padding: 8px 14px; }
+  }
+
+  /* ---------- 容器查询：按右侧栏真实可用宽度自适应（双栏并排窄宽排版） ---------- */
+  /* 双栏时窗口宽 720–1050px，但 #swimlane 实际只有 ~450–640px，媒体查询测不到，靠容器查询兜住 */
+  @container swimpane (max-width: 660px) {
+    .sw-inner { gap: 8px; }
+    /* 标题行：允许换行，提示占满一行，排序胶囊完整可见 */
+    .sw-head { flex-wrap: wrap; gap: 6px 10px; }
+    .sw-head b { font-size: 13px; }
+    .sw-head-hint { flex: 1 1 100%; white-space: normal; }
+    #swimSortBtn { flex-shrink: 0; max-width: 100%; }
+    /* KPI：2×2，绝不裁掉第 4 张 */
+    .sw-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+    .sw-kpi { padding: 7px 9px 8px; border-radius: 12px; }
+    .sw-kpi-label { font-size: 10px; }
+    .sw-kpi-value { font-size: 14px; }
+    .sw-card { border-radius: 14px; }
+    /* 刻度轴：隐藏左侧标签，时间刻度铺满 100% */
+    .sw-axis { grid-template-columns: minmax(0, 1fr); gap: 0; padding: 6px 10px; border-radius: 13px 13px 0 0; }
+    .sw-axis-l { display: none; }
+    .sw-axis .sw-ticks { width: 100%; }
+    /* 泳道行：上下两层单列瀑布卡，时间条占满整宽 */
+    .sw-row { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 9px 10px; align-items: stretch; }
+    .sw-card > .sw-row:last-child { border-radius: 0 0 13px 13px; }
+    .sw-label { gap: 3px; }
+    .sw-track { height: 24px; overflow: hidden; }
+    .sw-bar-dur { font-size: 9.5px; }
+  }
+
+  @container statspane (max-width: 680px) {
+    /* KPI：2×2；表格卡片让位给紧凑模型卡片 */
+    .ms-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .ms-kpi { padding: 9px 10px 10px; border-radius: 14px; }
+    .ms-kpi-label { font-size: 10.5px; }
+    .ms-kpi-value { font-size: 19px; }
+    .ms-kpi-sub { font-size: 10.5px; }
+    .ms-share-card { padding: 9px 11px 10px; border-radius: 14px; }
+    .ms-share-name { max-width: 96px; }
+    .ms-table-card { display: none; }
+    .ms-cards { display: flex; }
+  }
+
+  @media (max-width: 420px) {
+    .hdr-title { max-width: 40vw; }
+    .meta-head { flex-wrap: wrap; }
+    .meta-title { flex: 1 1 100%; }
+    .meta-ops { margin-left: auto; }
+    .step-name { max-width: 30%; }
+  }
+  /* ============================================================
+     切片 1 · 60fps 开发者工具级微动效体系（纯 CSS，不改结构与 JS）
+     · 关键帧：dshShimmer / dshViewIn / dshEnter / dshNumBump
+     · 切片 2 由 JS 挂类即可启用：dsh-view-in / dsh-anim / dsh-enter / dsh-bump
+     ============================================================ */
+
+  /* —— 液态扫光关键帧：由 -120% 扫至 220%，GPU 合成层仅位移 —— */
+  @keyframes dshShimmer {
+    0% { transform: translateX(-120%); }
+    100% { transform: translateX(220%); }
+  }
+
+  /* —— 视图切换 / 面板入场 —— */
+  @keyframes dshViewIn {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
+  }
+  .dsh-view-in { animation: dshViewIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) both; }
+
+  /* —— Bento KPI 错位入场（45ms 步进，形成从左到右的呼吸感） —— */
+  .dsh-anim .ms-kpi,
+  .dsh-anim .sw-kpi { animation: dshViewIn 0.26s cubic-bezier(0.16, 1, 0.3, 1) both; }
+  .dsh-anim .ms-kpi:nth-child(1), .dsh-anim .sw-kpi:nth-child(1) { animation-delay: 0ms; }
+  .dsh-anim .ms-kpi:nth-child(2), .dsh-anim .sw-kpi:nth-child(2) { animation-delay: 45ms; }
+  .dsh-anim .ms-kpi:nth-child(3), .dsh-anim .sw-kpi:nth-child(3) { animation-delay: 90ms; }
+  .dsh-anim .ms-kpi:nth-child(4), .dsh-anim .sw-kpi:nth-child(4) { animation-delay: 135ms; }
+
+  /* —— 新增卡片滑入 + 高亮描边（事件实时追加时使用） —— */
+  @keyframes dshEnter {
+    0% { opacity: 0; transform: translateY(-6px) scale(0.985); box-shadow: 0 0 0 1px var(--dsh-blue), 0 6px 20px rgba(10, 132, 255, 0.22); }
+    45% { opacity: 1; transform: none; box-shadow: 0 0 0 1px rgba(10, 132, 255, 0.45), 0 4px 14px rgba(10, 132, 255, 0.14); }
+    100% { opacity: 1; transform: none; }
+  }
+  .dsh-enter { animation: dshEnter 0.65s cubic-bezier(0.16, 1, 0.3, 1) both; }
+
+  /* —— 计数微弹跳（Token / 事件数递增时使用） —— */
+  @keyframes dshNumBump {
+    0% { transform: scale(1); }
+    40% { transform: scale(1.22); }
+    100% { transform: scale(1); }
+  }
+  .dsh-bump { display: inline-block; animation: dshNumBump 0.32s cubic-bezier(0.22, 1, 0.36, 1); }
+
+  /* —— 按压微反馈：0.985 轻量回弹，松开走各卡自身 transition 回位 —— */
+  .step-head { transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), background 0.15s ease; }
+  .run:active, .ms-card:active, .proj-pill:active, .step-head:active { transform: scale(0.985); }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.001ms !important; animation-delay: 0ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; transition-delay: 0ms !important; scroll-behavior: auto !important; }
+  }
+
