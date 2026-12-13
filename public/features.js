@@ -821,6 +821,7 @@
   let renameInputEl = null;
   let renameResetBtn = null;
   let renameSaveBtn = null;
+  let renameDeleteBtn = null;
   let renameCtx = { currentName: '', rawProject: '' };
   let renameBusy = false;
 
@@ -881,6 +882,7 @@
             ' placeholder="输入新的项目显示名称（留空恢复默认）">' +
         '</div>' +
         '<div class="rename-ops">' +
+          '<button type="button" id="renameProjDeleteBtn" class="rn-btn is-danger">🗑 删除该项目</button>' +
           '<button type="button" id="renameResetBtn" class="rename-btn rename-reset hidden" title="恢复为原始目录名">恢复默认名</button>' +
           '<button type="button" id="renameCancelBtn" class="rename-btn">取消</button>' +
           '<button type="button" id="renameSaveBtn" class="rename-btn rename-primary">保存</button>' +
@@ -892,6 +894,7 @@
     renameInputEl = wrap.querySelector('#renameProjInput');
     renameResetBtn = wrap.querySelector('#renameResetBtn');
     renameSaveBtn = wrap.querySelector('#renameSaveBtn');
+    renameDeleteBtn = wrap.querySelector('#renameProjDeleteBtn');
 
     wrap.addEventListener('click', (e) => {
       const hit = e.target && e.target.closest ? e.target.closest('[data-rename-close]') : null;
@@ -903,6 +906,7 @@
     if (cancelBtn) cancelBtn.addEventListener('click', closeRenameModal);
     if (renameSaveBtn) renameSaveBtn.addEventListener('click', () => submitRename());
     if (renameResetBtn) renameResetBtn.addEventListener('click', () => submitRename(''));
+    if (renameDeleteBtn) renameDeleteBtn.addEventListener('click', onDeleteProjectClick);
     wrap.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' || e.key === 'Esc') {
         e.preventDefault();
@@ -925,6 +929,7 @@
     if (renameInputEl) renameInputEl.disabled = !!busy;
     if (renameSaveBtn) renameSaveBtn.disabled = !!busy;
     if (renameResetBtn) renameResetBtn.disabled = !!busy;
+    if (renameDeleteBtn) renameDeleteBtn.disabled = !!busy;
   }
 
   function openRenameModal(projName) {
@@ -1057,16 +1062,229 @@
   }
 
   // ================================================================
+  // 功能 5：安全删除（自定义磨砂确认框；禁用 window.confirm）
+  // ================================================================
+  let confirmDelEl = null;
+  let confirmDelBusy = false;
+  let confirmDelOnConfirm = null;
+  let confirmDelLastFocus = null;
+
+  function runTitleOf(r) {
+    const raw = r && r.title != null ? String(r.title).trim() : '';
+    if (raw) return raw;
+    if (r && r.model) return String(r.model);
+    if (r && r.provider) return String(r.provider);
+    return (r && r.runId) || '未命名任务';
+  }
+
+  function httpErrText(j, res) {
+    return (j && (j.message || j.error)) || ('HTTP ' + res.status);
+  }
+
+  /** 动态创建确认框（只建一次），挂到 body 避免被侧栏 overflow 裁切。 */
+  function ensureDeleteConfirm() {
+    if (confirmDelEl) return confirmDelEl;
+    const wrap = document.createElement('div');
+    wrap.id = 'confirmDelModal';
+    wrap.className = 'hidden';
+    wrap.setAttribute('role', 'dialog');
+    wrap.setAttribute('aria-modal', 'true');
+    wrap.setAttribute('aria-label', '确认删除');
+    wrap.setAttribute('aria-hidden', 'true');
+    wrap.innerHTML =
+      '<div class="del-mask" data-del-close="1"></div>' +
+      '<div class="del-panel" role="document">' +
+        '<div class="del-head">' +
+          '<div class="del-head-title"><span class="del-ico">🗑</span><span id="confirmDelTitle"></span></div>' +
+          '<button type="button" id="confirmDelCloseBtn" class="del-close" title="关闭（Esc）" aria-label="关闭">✕</button>' +
+        '</div>' +
+        '<div class="del-body">' +
+          '<div class="del-msg" id="confirmDelMsg"></div>' +
+        '</div>' +
+        '<div class="del-ops">' +
+          '<button type="button" id="confirmDelCancelBtn" class="del-btn">取消</button>' +
+          '<button type="button" id="confirmDelOkBtn" class="del-btn is-danger">确认删除</button>' +
+        '</div>' +
+      '</div>';
+    document.body.appendChild(wrap);
+    confirmDelEl = wrap;
+
+    wrap.addEventListener('click', (e) => {
+      if (confirmDelBusy) return;
+      const hit = e.target && e.target.closest ? e.target.closest('[data-del-close]') : null;
+      if (hit) closeDeleteConfirm();
+    });
+    const closeBtn = wrap.querySelector('#confirmDelCloseBtn');
+    if (closeBtn) closeBtn.addEventListener('click', closeDeleteConfirm);
+    const cancelBtn = wrap.querySelector('#confirmDelCancelBtn');
+    if (cancelBtn) cancelBtn.addEventListener('click', closeDeleteConfirm);
+    const okBtn = wrap.querySelector('#confirmDelOkBtn');
+    if (okBtn) okBtn.addEventListener('click', submitDeleteConfirm);
+    return wrap;
+  }
+
+  function setDeleteConfirmBusy(busy) {
+    confirmDelBusy = !!busy;
+    if (!confirmDelEl) return;
+    confirmDelEl.classList.toggle('is-busy', confirmDelBusy);
+    ['#confirmDelOkBtn', '#confirmDelCancelBtn', '#confirmDelCloseBtn'].forEach((sel) => {
+      const btn = confirmDelEl.querySelector(sel);
+      if (btn) btn.disabled = confirmDelBusy;
+    });
+  }
+
+  function openDeleteConfirm(opts) {
+    const o = opts || {};
+    ensureDeleteConfirm();
+    confirmDelLastFocus = document.activeElement;
+    const titleEl = confirmDelEl.querySelector('#confirmDelTitle');
+    const msgEl = confirmDelEl.querySelector('#confirmDelMsg');
+    const okBtn = confirmDelEl.querySelector('#confirmDelOkBtn');
+    if (titleEl) titleEl.textContent = String(o.title || '确认删除');
+    if (msgEl) msgEl.textContent = String(o.message || '');
+    if (okBtn) {
+      okBtn.textContent = String(o.confirmLabel || '确认删除');
+      okBtn.disabled = false;
+    }
+    confirmDelOnConfirm = typeof o.onConfirm === 'function' ? o.onConfirm : null;
+    setDeleteConfirmBusy(false);
+    confirmDelEl.classList.remove('hidden');
+    confirmDelEl.setAttribute('aria-hidden', 'false');
+    requestAnimationFrame(() => {
+      if (!confirmDelEl || confirmDelEl.classList.contains('hidden')) return;
+      const cancelBtn = confirmDelEl.querySelector('#confirmDelCancelBtn');
+      const target = cancelBtn || confirmDelEl.querySelector('#confirmDelOkBtn');
+      if (target) { try { target.focus({ preventScroll: true }); } catch { /* 忽略 */ } }
+    });
+  }
+
+  function closeDeleteConfirm() {
+    if (!confirmDelEl || confirmDelBusy) return;
+    confirmDelEl.classList.add('hidden');
+    confirmDelEl.setAttribute('aria-hidden', 'true');
+    confirmDelOnConfirm = null;
+    const back = confirmDelLastFocus;
+    confirmDelLastFocus = null;
+    if (back && typeof back.focus === 'function') {
+      try { back.focus({ preventScroll: true }); } catch { /* 忽略 */ }
+    }
+  }
+
+  async function submitDeleteConfirm() {
+    if (confirmDelBusy) return;
+    const fn = confirmDelOnConfirm;
+    if (!fn) { closeDeleteConfirm(); return; }
+    setDeleteConfirmBusy(true);
+    try {
+      await fn();
+      setDeleteConfirmBusy(false);
+      closeDeleteConfirm();
+    } catch (e) {
+      setDeleteConfirmBusy(false);
+      const msg = e && e.message ? e.message : String(e);
+      app.toast('删除失败：' + msg, true);
+    }
+  }
+
+  // Escape 关闭：仅在确认框可见时生效（提交中不响应）
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' && e.key !== 'Esc') return;
+    if (!confirmDelEl || confirmDelEl.classList.contains('hidden')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeDeleteConfirm();
+  });
+
+  // ---------- 单任务删除 ----------
+  let deleteRunBound = false;
+
+  /** 同步删除按钮：有选中任务且不在运行中才显示。 */
+  function refreshDeleteBtn() {
+    const btn = document.getElementById('deleteRunBtn');
+    if (!btn) return;
+    if (!deleteRunBound) {
+      btn.addEventListener('click', onDeleteRunClick);
+      deleteRunBound = true;
+    }
+    const r = currentRun();
+    btn.classList.toggle('hidden', !r || r.status === 'running');
+  }
+
+  function onDeleteRunClick() {
+    const r = currentRun();
+    if (!r || r.status === 'running') return;
+    const id = r.runId;
+    openDeleteConfirm({
+      title: '删除任务记录',
+      message: '确认删除任务「' + runTitleOf(r) + '」的历史记录？此操作不可撤销。',
+      confirmLabel: '确认删除',
+      onConfirm: async () => {
+        const res = await app.apiFetch('/api/run/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id }),
+        });
+        let j = null;
+        try { j = await res.json(); } catch { j = null; }
+        if (!res.ok) throw new Error(httpErrText(j, res));
+
+        const at = cmpIds.indexOf(id);
+        if (at >= 0) {
+          cmpIds.splice(at, 1);
+          paintCompare();
+        }
+        if (app.state.selectedId === id) app.state.selectedId = null;
+        await app.fetchRuns();
+        app.toast('已删除任务记录');
+      },
+    });
+  }
+
+  // ---------- 项目批量删除（入口在重命名弹窗左下） ----------
+  function onDeleteProjectClick() {
+    const projName = renameCtx.currentName;
+    if (!projName || projName === 'all') return;
+    const runs = (state.runs || []).filter((r) => renameProjectOf(r) === projName);
+    const total = runs.length;
+    const running = runs.filter((r) => r && r.status === 'running').length;
+    closeRenameModal();
+    openDeleteConfirm({
+      title: '删除项目',
+      message: '确认删除项目「' + projName + '」下的全部历史记录（共 ' + total + ' 条' +
+        (running ? '，其中 ' + running + ' 条运行中将自动跳过' : '') + '）？此操作不可撤销。',
+      confirmLabel: '确认删除',
+      onConfirm: async () => {
+        const res = await app.apiFetch('/api/projects/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ project: projName }),
+        });
+        let j = null;
+        try { j = await res.json(); } catch { j = null; }
+        if (!res.ok) throw new Error(httpErrText(j, res));
+
+        const deleted = Number(j && j.deletedRuns) || 0;
+        const skipped = Number(j && j.skippedRunning) || 0;
+        if (app.state.projectFilter === projName) app.setProjectFilter('all');
+        await app.fetchRuns();
+        app.toast('已删除 ' + deleted + ' 条历史记录，跳过 ' + skipped + ' 条运行中任务');
+      },
+    });
+  }
+
+  // ================================================================
   // 挂载钩子 + 启动时主动补一次（首屏可能已在 features.js 加载前渲染完）
   // ================================================================
   app.on('afterRenderRuns', paintRunBudgets);
   app.on('afterRenderRuns', paintCompare);
   app.on('afterRenderMeta', () => {
     refreshRerunBtn();
+    refreshDeleteBtn();
     paintMetaBudget();
   });
   // afterRenderRight 兜住「只换选中项、未重绘列表」的场景
   app.on('afterRenderRight', refreshRerunBtn);
+  app.on('afterRenderRight', refreshDeleteBtn);
   // 胶囊栏每次重建后补 ✎ / 右键（启动时 refreshAll 里也主动跑一次）
   app.on('afterRenderProjectBar', decorateProjectPills);
 
@@ -1074,6 +1292,7 @@
     paintRunBudgets();
     paintCompare();
     refreshRerunBtn();
+    refreshDeleteBtn();
     paintMetaBudget();
     decorateProjectPills();
   }

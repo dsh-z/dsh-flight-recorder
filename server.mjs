@@ -10,6 +10,8 @@
 // POST /api/run/kill          JSON body { id } 或 query ?id=（新式）
 // POST /api/runs/:id/kill     同上（旧式，路径传 id）；强杀运行中任务（Windows：taskkill /PID <pid> /T /F）
 // POST /api/runs/cleanup      清理历史日志：{ mode: "completed" } 或 { mode: "keep_latest", keep?: 20 }
+// POST /api/run/delete        删除单条非运行中任务：{ id }（运行中 409）
+// POST /api/projects/delete   按项目批量删除非运行中任务：{ project }（运行中跳过，清残留别名）
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,6 +24,8 @@ import {
   killRun,
   cleanupRunsWithStatus,
   renameProjectWithStatus,
+  deleteRunWithStatus,
+  deleteProjectRunsWithStatus,
   isValidRunId,
   invalidateRuns,
   takeRunsChanges,
@@ -134,6 +138,38 @@ async function handleProjectRename(req, res) {
   sendJson(res, result.status, result.body);
 }
 
+/** POST /api/run/delete：删除单条非运行中任务（运行中返回 409）。 */
+async function handleRunDelete(req, res) {
+  let payload;
+  try {
+    payload = await readJsonBody(req);
+  } catch (err) {
+    const code = Number(err && err.statusCode) || 400;
+    sendJson(res, code, { ok: false, error: String(err && err.message || err) });
+    return;
+  }
+
+  const result = deleteRunWithStatus(payload || {});
+  if (result.status === 200) notifyRunsChanged();
+  sendJson(res, result.status, result.body);
+}
+
+/** POST /api/projects/delete：按项目批量删除非运行中任务（运行中任务一律跳过）。 */
+async function handleProjectDelete(req, res) {
+  let payload;
+  try {
+    payload = await readJsonBody(req);
+  } catch (err) {
+    const code = Number(err && err.statusCode) || 400;
+    sendJson(res, code, { ok: false, error: String(err && err.message || err) });
+    return;
+  }
+
+  const result = deleteProjectRunsWithStatus(payload || {});
+  if (result.status === 200) notifyRunsChanged();
+  sendJson(res, result.status, result.body);
+}
+
 /** 强杀入口（新旧路由共用）：核心层返回 { status, body }，原样映射成 HTTP 响应。 */
 function handleKill(res, id) {
   const result = killRun(id);
@@ -238,6 +274,24 @@ const server = http.createServer((req, res) => {
       handleProjectRename(req, res).catch((err) => {
         console.error('[rename]', err && err.message || err);
         if (!res.headersSent) sendJson(res, 500, { ok: false, error: '重命名失败' }); else res.end();
+      });
+      return;
+    }
+    // ---- 删除单条任务：POST /api/run/delete ----
+    if (urlPath === '/api/run/delete') {
+      if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method not allowed' }); return; }
+      handleRunDelete(req, res).catch((err) => {
+        console.error('[delete]', err && err.message || err);
+        if (!res.headersSent) sendJson(res, 500, { ok: false, error: '删除失败' }); else res.end();
+      });
+      return;
+    }
+    // ---- 按项目批量删除：POST /api/projects/delete ----
+    if (urlPath === '/api/projects/delete') {
+      if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method not allowed' }); return; }
+      handleProjectDelete(req, res).catch((err) => {
+        console.error('[delete]', err && err.message || err);
+        if (!res.headersSent) sendJson(res, 500, { ok: false, error: '删除失败' }); else res.end();
       });
       return;
     }

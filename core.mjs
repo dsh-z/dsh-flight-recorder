@@ -6,6 +6,7 @@
 //       killRun(runId) / cleanupRuns(payload) / isValidRunId(id) / resolveProjectInfo(meta)
 // 另导出给 HTTP 传输层复用的辅助面：getRuns()（指纹缓存）/ takeRunsChanges() /
 //       invalidateRuns() / cleanupRunsWithStatus(payload)
+//       deleteRunWithStatus(payload) / deleteProjectRunsWithStatus(payload)
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -657,6 +658,20 @@ function unlinkRunFile(runId, suffix) {
   }
 }
 
+/** 删除指定 runId 的 meta/jsonl 两个文件（忽略 ENOENT），返回实际删除的文件数。 */
+function removeRunFiles(runId) {
+  let deletedFiles = 0;
+  for (const file of [metaFileOf(runId), jsonlFileOf(runId)]) {
+    try {
+      fs.unlinkSync(file);
+      deletedFiles++;
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') console.error('[delete]', runId, err && err.message);
+    }
+  }
+  return deletedFiles;
+}
+
 /** 删除单个非运行任务的两个文件；删除前重读 meta 二次确认不是 running。 */
 function deleteRunFiles(item) {
   if (item.running) return false;
@@ -770,4 +785,76 @@ export function renameProjectWithStatus(payload) {
       aliases,
     },
   };
+}
+
+/**
+ * 删除单条非运行中任务的 .meta.json 与 .jsonl（运行中一律拒绝）。
+ * payload：{ id }
+ * @returns {{status:number, body:object}}
+ */
+export function deleteRunWithStatus(payload) {
+  const id = String(payload?.id || '').trim();
+  if (!isValidRunId(id)) {
+    return { status: 400, body: { ok: false, error: 'invalid run id' } };
+  }
+
+  const run = listRuns().find((r) => r.runId === id);
+  if (!run && !fs.existsSync(metaFileOf(id))) {
+    return { status: 404, body: { ok: false, error: '任务不存在' } };
+  }
+  if (run && run.status === 'running') {
+    return { status: 409, body: { ok: false, error: '任务正在运行中，请先停止后再删除' } };
+  }
+
+  const deletedFiles = removeRunFiles(id);
+  invalidateRuns();
+  return { status: 200, body: { ok: true, id, deletedFiles } };
+}
+
+/**
+ * 删除指定项目下所有非运行中任务，并在无运行中任务残留时清理空项目的别名。
+ * payload：{ project }
+ * @returns {{status:number, body:object}}
+ */
+export function deleteProjectRunsWithStatus(payload) {
+  const proj = String(payload?.project || '').trim();
+  if (!proj || proj === 'all') {
+    return { status: 400, body: { ok: false, error: '无效的项目名称' } };
+  }
+
+  const targets = listRuns().filter((r) => r.projectName === proj || r.project === proj || r.rawProject === proj);
+  let deletedRuns = 0;
+  let skippedRunning = 0;
+  const rawProjects = new Set();
+
+  for (const r of targets) {
+    if (r.status === 'running') {
+      skippedRunning++;
+      continue;
+    }
+    removeRunFiles(r.runId);
+    deletedRuns++;
+    if (r.rawProject) rawProjects.add(r.rawProject);
+  }
+
+  if (skippedRunning === 0 && rawProjects.size > 0) {
+    const aliases = loadProjectAliases();
+    let mutated = false;
+    for (const rawProject of rawProjects) {
+      if (Object.prototype.hasOwnProperty.call(aliases, rawProject)) {
+        delete aliases[rawProject];
+        mutated = true;
+      }
+      for (const [key, value] of Object.entries(aliases)) {
+        if (value === proj || value === rawProject) {
+          delete aliases[key];
+          mutated = true;
+        }
+      }
+    }
+    if (mutated) saveProjectAliases(aliases);
+  }
+
+  invalidateRuns();
+  return { status: 200, body: { ok: true, project: proj, deletedRuns, skippedRunning } };
 }

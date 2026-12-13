@@ -2450,3 +2450,129 @@
     .rename-body { padding: 10px; }
     .rename-ops { padding: 0 10px 10px; }
   }
+
+  /* ============================================================
+     features.js 增量样式：安全删除（单任务 + 项目批量删除）
+     仅追加选择器，颜色全部走 --dsh-* 变量
+     ============================================================ */
+
+  /* —— 危险按钮：红语义色胶囊，悬停提亮 —— */
+  .rn-btn { font-size: 11.5px; padding: 5px 12px; border-radius: 980px; }
+  .meta-op-btn.is-danger,
+  .rn-btn.is-danger {
+    color: var(--dsh-red-ink);
+    background: var(--dsh-red-soft);
+    border: 1px solid transparent;
+    font-weight: 600;
+    transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.12s ease;
+  }
+  .meta-op-btn.is-danger:hover,
+  .rn-btn.is-danger:hover {
+    color: #fff;
+    background: var(--dsh-red);
+    border-color: var(--dsh-red);
+    transform: none;
+  }
+  .meta-op-btn.is-danger:active,
+  .rn-btn.is-danger:active { transform: scale(0.96); }
+  .meta-op-btn.is-danger:focus-visible,
+  .rn-btn.is-danger:focus-visible { outline: 2px solid var(--dsh-red); outline-offset: 1px; }
+  .meta-op-btn.is-danger:disabled,
+  .rn-btn.is-danger:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+
+  /* 重命名弹窗底部：删除项目靠左，原「恢复默认名」紧随其后 */
+  #renameProjDeleteBtn { margin-right: auto; }
+  .rename-ops .rename-btn.rename-reset { margin-right: 0; }
+
+  /* —— 删除确认框：与 #renameProjModal 同风格（白色极简 / 液态黑磨砂） —— */
+  #confirmDelModal {
+    position: fixed; inset: 0; z-index: 340;
+    display: flex; align-items: center; justify-content: center;
+    padding: 16px;
+  }
+  .del-mask {
+    position: absolute; inset: 0;
+    background: rgba(0, 0, 0, 0.46);
+    -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+    animation: delFade 0.18s ease-out both;
+  }
+  @keyframes delFade { from { opacity: 0; } to { opacity: 1; } }
+  .del-panel {
+    position: relative; z-index: 1;
+    width: min(400px, calc(100vw - 32px));
+    max-height: calc(100vh - 32px);
+    display: flex; flex-direction: column;
+    background: var(--dsh-card);
+    border: 1px solid var(--dsh-card-border);
+    border-radius: 18px;
+    box-shadow: var(--dsh-shadow-md);
+    overflow: hidden;
+    animation: delPanelIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+  [data-theme="dark"] .del-panel {
+    background: var(--dsh-menu-bg);
+    -webkit-backdrop-filter: blur(var(--dsh-glass-blur)) saturate(180%);
+    backdrop-filter: blur(var(--dsh-glass-blur)) saturate(180%);
+    background-image: radial-gradient(420px 160px at 50% 0%, rgba(255, 69, 58, 0.12), rgba(191, 90, 242, 0.04) 45%, transparent 75%);
+  }
+  @keyframes delPanelIn {
+    from { opacity: 0; transform: scale(0.97) translateY(6px); }
+    to { opacity: 1; transform: none; }
+  }
+  .del-head {
+    display: flex; align-items: center; gap: 10px;
+    padding: 11px 14px 10px;
+    border-bottom: 1px solid var(--dsh-border);
+    flex-shrink: 0; min-width: 0;
+  }
+  .del-head-title {
+    display: flex; align-items: center; gap: 7px; min-width: 0;
+    font-size: 14px; font-weight: 650; letter-spacing: -0.02em;
+    color: var(--dsh-text);
+  }
+  .del-ico {
+    flex-shrink: 0;
+    width: 22px; height: 22px; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 11px; line-height: 1;
+    color: var(--dsh-red-ink); background: var(--dsh-red-soft);
+  }
+  .del-close {
+    margin-left: auto;
+    width: 26px; height: 26px; min-width: 26px; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 12px; line-height: 1;
+    color: var(--dsh-muted); background: var(--dsh-chip-bg);
+    border-color: transparent; border-radius: 50%;
+  }
+  .del-close:hover {
+    color: var(--dsh-red-ink); background: var(--dsh-red-soft);
+    border-color: transparent; transform: none;
+  }
+  .del-body { padding: 13px 15px 15px; }
+  .del-msg {
+    font-size: 12.5px; line-height: 1.65; color: var(--dsh-text);
+    word-break: break-word; overflow-wrap: anywhere;
+  }
+  .del-ops {
+    display: flex; align-items: center; justify-content: flex-end; gap: 6px;
+    padding: 0 14px 14px;
+  }
+  .del-btn { font-size: 11.5px; padding: 5px 12px; border-radius: 980px; }
+  .del-btn.is-danger {
+    color: #fff; background: var(--dsh-red); border-color: var(--dsh-red);
+    font-weight: 600; box-shadow: 0 2px 10px var(--dsh-red-soft);
+  }
+  .del-btn.is-danger:hover {
+    filter: brightness(1.08); border-color: var(--dsh-red); transform: none;
+  }
+  .del-btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; box-shadow: none; }
+  #confirmDelModal.is-busy .del-mask { cursor: progress; }
+
+  @media (max-width: 420px) {
+    #confirmDelModal { padding: 8px; }
+    .del-panel { border-radius: 16px; }
+    .del-head { padding: 9px 10px; }
+    .del-body { padding: 10px; }
+    .del-ops { padding: 0 10px 10px; }
+  }
