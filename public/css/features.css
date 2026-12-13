@@ -606,7 +606,8 @@
   }
   .rename-sub b { color: var(--dsh-text); font-weight: 600; }
   .rename-sub .rename-raw { color: var(--dsh-muted); opacity: 0.9; }
-  #renameProjInput {
+  #renameProjInput,
+  #bindConvInput {
     width: 100%; box-sizing: border-box;
     padding: 8px 10px; border-radius: 10px;
     font-size: 12.5px; line-height: 1.4;
@@ -615,13 +616,16 @@
     outline: none;
     transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
   }
-  #renameProjInput::placeholder { color: var(--dsh-muted); opacity: 0.68; }
-  #renameProjInput:focus {
+  #renameProjInput::placeholder,
+  #bindConvInput::placeholder { color: var(--dsh-muted); opacity: 0.68; }
+  #renameProjInput:focus,
+  #bindConvInput:focus {
     background: var(--dsh-card);
     border-color: var(--dsh-blue);
     box-shadow: 0 0 0 3px var(--dsh-blue-soft);
   }
-  #renameProjInput:disabled { opacity: 0.6; cursor: not-allowed; }
+  #renameProjInput:disabled,
+  #bindConvInput:disabled { opacity: 0.6; cursor: not-allowed; }
   .rename-ops {
     display: flex; align-items: center; justify-content: flex-end; gap: 6px;
     padding: 0 14px 14px;
@@ -972,4 +976,125 @@
     .hm-sub { display: none; }
     .hm-body { padding: 10px 11px 11px; }
     .hm-kv { grid-template-columns: 52px minmax(0, 1fr); }
+  }
+
+  /* ============================================================
+     当前对话 ↔ 看板绑定：胶囊徽章 / 绑定动作胶囊 / 独立绑定弹窗
+     颜色全部走 --dsh-*，亮色与深色共用同一套语义色
+     ============================================================ */
+
+  /* —— 已绑定看板的项目胶囊：蓝色描边 + 轻底，与 .active（筛选态）互不冲突 —— */
+  .proj-pill.is-bound {
+    border-color: var(--dsh-blue);
+    color: var(--dsh-blue-ink);
+    background: var(--dsh-blue-soft);
+    font-weight: 600;
+  }
+  .proj-pill.is-bound:hover { border-color: var(--dsh-blue); color: var(--dsh-blue-ink); background: var(--dsh-blue-soft); }
+  .proj-pill.is-bound.active {
+    background: var(--dsh-blue); border-color: var(--dsh-blue); color: #fff;
+  }
+  .proj-pill.is-bound.active .pp-count { opacity: 0.9; }
+  .pp-pin {
+    display: inline-flex; align-items: center; justify-content: center;
+    flex-shrink: 0; width: 11px; height: 11px;
+    color: var(--dsh-blue);
+    opacity: 0.95;
+  }
+  .pp-pin svg { display: block; width: 100%; height: 100%; }
+  .proj-pill.is-bound.active .pp-pin { color: #fff; }
+
+  /* —— 胶囊栏尾部：绑定 / 换绑对话 —— */
+  .proj-bind-btn { gap: 4px; font-weight: 600; }
+  .proj-bind-btn .pb-ico {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 10px; height: 10px; flex-shrink: 0;
+  }
+  .proj-bind-btn .pb-ico svg { display: block; width: 100%; height: 100%; }
+  .proj-bind-btn.is-unbound {
+    border-style: dashed; border-color: var(--dsh-blue);
+    color: var(--dsh-blue-ink); background: transparent;
+  }
+  .proj-bind-btn.is-unbound:hover {
+    background: var(--dsh-blue-soft); color: var(--dsh-blue-ink);
+    border-color: var(--dsh-blue); transform: none;
+  }
+  .proj-bind-btn.is-bound-conv {
+    border-style: solid; border-color: transparent;
+    color: var(--dsh-green-ink); background: var(--dsh-green-soft);
+    padding: 2px 8px; font-size: 10.5px;
+  }
+  .proj-bind-btn.is-bound-conv:hover {
+    color: var(--dsh-green-ink); background: var(--dsh-green-soft);
+    border-color: var(--dsh-green); transform: none;
+  }
+  .proj-bind-btn:focus-visible { outline: 2px solid var(--dsh-blue); outline-offset: 1px; }
+
+  /* —— 重命名弹窗内快捷绑定按钮：次要紫调，与主操作「保存」拉开层级 —— */
+  #renameProjBindBtn.rename-bind {
+    width: 100%; margin-top: 1px; padding: 5px 10px;
+    border-radius: 9px;
+    font-size: 11px; font-weight: 600; line-height: 1.5;
+    color: var(--dsh-purple-ink);
+    background: var(--dsh-purple-soft);
+    border: 1px dashed var(--dsh-purple);
+    transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+  }
+  #renameProjBindBtn.rename-bind:hover {
+    color: var(--dsh-purple-ink); background: var(--dsh-purple-soft);
+    border-color: var(--dsh-purple); transform: none;
+  }
+  #renameProjBindBtn.rename-bind.is-unbind {
+    color: var(--dsh-red-ink); background: var(--dsh-red-soft);
+    border-color: var(--dsh-red);
+  }
+  #renameProjBindBtn.rename-bind:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  /* —— 独立绑定弹窗：复用 .rename-mask / .rename-panel 的磨砂面板 —— */
+  #bindConvModal {
+    position: fixed; inset: 0; z-index: 330;
+    display: flex; align-items: center; justify-content: center;
+    padding: 16px;
+  }
+  .bind-panel { width: min(400px, calc(100vw - 32px)); }
+  .bind-ico { color: var(--dsh-blue-ink); background: var(--dsh-blue-soft); }
+  .bind-ico svg { display: block; width: 11px; height: 11px; }
+
+  .bind-quick-list {
+    display: flex; flex-wrap: wrap; gap: 5px;
+    max-height: 116px; overflow-y: auto;
+    padding: 2px;
+  }
+  .bind-quick {
+    display: inline-flex; align-items: center; gap: 4px;
+    max-width: 100%; padding: 2px 9px; border-radius: 980px;
+    font-size: 11px; line-height: 1.5; font-weight: 500;
+    color: var(--dsh-muted);
+    background: var(--dsh-chip-bg);
+    border: 1px solid var(--dsh-border);
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  }
+  .bind-quick .bq-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bind-quick .bq-pin { display: inline-flex; width: 10px; height: 10px; flex-shrink: 0; }
+  .bind-quick .bq-pin svg { display: block; width: 100%; height: 100%; }
+  .bind-quick:hover {
+    color: var(--dsh-text); background: var(--dsh-seg-hover);
+    border-color: var(--dsh-border-strong); transform: none;
+  }
+  .bind-quick.active {
+    color: #fff; background: var(--dsh-blue); border-color: var(--dsh-blue); font-weight: 600;
+  }
+  .bind-quick.active .bq-pin { color: currentColor; }
+  .bind-quick:focus-visible { outline: 2px solid var(--dsh-blue); outline-offset: 1px; }
+  .bind-quick-empty {
+    display: block; padding: 6px 2px;
+    font-size: 11px; color: var(--dsh-muted);
+  }
+  #bindConvUnbindBtn { margin-right: auto; }
+  #bindConvModal.is-busy .rename-panel { opacity: 0.92; }
+
+  @media (max-width: 420px) {
+    #bindConvModal { padding: 8px; }
+    .bind-panel { width: calc(100vw - 24px); border-radius: 16px; }
+    .bind-quick-list { max-height: 92px; }
   }

@@ -4,10 +4,10 @@
 import { state, on, STATUS_LABEL, apiFetch } from './state.js';
 import { toast, esc, fmtDuration, fmtTokens, liveDuration } from './utils.js';
 import { modelShortName } from '../data/events.js';
-import { renderRuns } from '../render/sidebar.js';
+import { renderRuns, renderProjectBar } from '../render/sidebar.js';
 import { renderMeta } from '../render/detail.js';
 import { renderRight } from '../render/views.js';
-import { fetchRuns, setProjectFilter } from '../data/store.js';
+import { fetchRuns, fetchRuntimeConfig, setProjectFilter } from '../data/store.js';
 
 export const app = {
   // 状态与钩子
@@ -26,10 +26,12 @@ export const app = {
   modelShortName,
   // 渲染入口
   renderRuns,
+  renderProjectBar,
   renderMeta,
   renderRight,
   // 数据流
   fetchRuns,
+  fetchRuntimeConfig,
   setProjectFilter,
 };
 

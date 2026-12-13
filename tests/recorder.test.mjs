@@ -107,6 +107,17 @@ async function httpGet(url) {
   return { status: res.status, contentType: String(res.headers.get('content-type') || ''), body };
 }
 
+async function httpPostJson(url, payload) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10000),
+  });
+  const body = await res.text();
+  return { status: res.status, contentType: String(res.headers.get('content-type') || ''), body };
+}
+
 // ---------------------------------------------------------------------------
 // Test 1：静态资源清单与安全边界
 // ---------------------------------------------------------------------------
@@ -481,6 +492,7 @@ test('Test 4：双端路由表一致性', () => {
     '/api/projects/rename',
     '/api/run/delete',
     '/api/projects/delete',
+    '/api/projects/bind-conversation',
     '/api/config',
     '/api/health',
   ];
@@ -488,11 +500,17 @@ test('Test 4：双端路由表一致性', () => {
   for (const route of routes) {
     assert.ok(serverSrc.includes(route), `server.mjs 缺少路由 ${route}`);
   }
+  for (const field of ['conversationId', 'boundProject']) {
+    assert.ok(serverSrc.includes(field), `server.mjs 缺少 /api/config 字段 ${field}`);
+  }
 
   if (fs.existsSync(PLUGIN_SIDECAR)) {
     const sidecarSrc = fs.readFileSync(PLUGIN_SIDECAR, 'utf8');
     for (const route of routes) {
       assert.ok(sidecarSrc.includes(route), `sidecar.mjs 缺少路由 ${route}`);
+    }
+    for (const field of ['conversationId', 'boundProject']) {
+      assert.ok(sidecarSrc.includes(field), `sidecar.mjs 缺少 /api/config 字段 ${field}`);
     }
   }
 });
@@ -624,6 +642,239 @@ test('Test 6：server.mjs 真实 HTTP 冒烟', async () => {
     assert.equal(missing.status, 404);
   } finally {
     await stopChild(child);
+    rmrf(tempRoot);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Test 7：会话绑定、.dsh-project 锚点与 5 级归类闭环（全隔离）
+// 子部分 A：core.mjs 五级优先级 + 动态改绑/解绑（隔离子进程）
+// 子部分 B：server.mjs 真实 HTTP + ANTIGRAVITY_CONVERSATION_ID 自动识别
+// 子部分 C：run-dsh-watch.ps1 静态契约（UTF-8 BOM 与关键片段）
+// 所有读写都落在 os.tmpdir() 下，绝不触碰用户真实 ~/.dsh-runs。
+// ---------------------------------------------------------------------------
+const CONV_CORE_CHILD_CODE = `
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const core = await import(pathToFileURL(process.env.DSH_CORE_FILE).href);
+const RUNS_DIR = core.RUNS_DIR;
+assert.equal(path.resolve(RUNS_DIR), path.resolve(process.env.DSH_EXPECTED_RUNS_DIR), 'RUNS_DIR 必须隔离到临时目录');
+assert.equal(path.resolve(core.CONV_PROJECTS_FILE), path.resolve(RUNS_DIR, 'conversation-projects.json'), '绑定文件必须位于隔离运行目录');
+
+const snapshot = () => Object.fromEntries(core.listRuns().map((r) => [r.runId, {
+  project: r.project,
+  rawProject: r.rawProject,
+  projectName: r.projectName,
+  projectKey: r.projectKey,
+  conversationId: r.conversationId,
+}]));
+
+const initial = snapshot();
+assert.equal(initial['run-explicit'].project, 'ExplicitProj', '① meta.project 必须最高优先');
+assert.equal(initial['run-conv'].project, 'workspace', '无绑定时应回退到 .ai-memory 标记目录名');
+assert.equal(initial['run-anchor'].project, 'AnchorProj', '.dsh-project 锚点必须去 BOM 且优先于 .ai-memory');
+assert.equal(initial['run-anchor'].projectKey, 'anchorproj');
+assert.equal(initial['run-anchor'].conversationId, '');
+assert.equal(initial['run-plain'].project, 'workspace', '无标记子目录应归并到含 .ai-memory 的祖先');
+assert.equal(initial['run-reserved'].project, 'workspace', '.dsh-project 仅含保留字 all 时必须被过滤并回退到 .ai-memory 标记');
+assert.notEqual(initial['run-reserved'].project.toLowerCase(), 'all', '绝不允许产生名为 all 的项目');
+assert.equal(initial['run-reserved'].projectKey, 'workspace', '保留字锚点不得进入 projectKey');
+
+const bound = core.bindConversationProjectWithStatus({ conversationId: 'conv-1', project: 'ConvProj' });
+assert.equal(bound.status, 200, '合法绑定应返回 200');
+assert.equal(bound.body.ok, true);
+assert.equal(bound.body.conversationId, 'conv-1');
+assert.equal(bound.body.project, 'ConvProj');
+assert.equal(bound.body.rawProject, 'ConvProj');
+assert.equal(bound.body.unbound, false);
+
+const afterBind = snapshot();
+assert.equal(afterBind['run-conv'].project, 'ConvProj', '会话绑定应接管无显式项目的运行');
+assert.equal(afterBind['run-explicit'].project, 'ExplicitProj', '① 显式项目不得被会话绑定覆盖');
+assert.equal(core.getConversationBinding('conv-1').project, 'ConvProj');
+assert.equal(core.getConversationBinding('conv-1').rawProject, 'ConvProj');
+
+const missingConv = core.bindConversationProjectWithStatus({ conversationId: '', project: 'X' });
+assert.equal(missingConv.status, 400, '空 conversationId 必须返回 400');
+const allProject = core.bindConversationProjectWithStatus({ conversationId: 'conv-1', project: 'all' });
+assert.equal(allProject.status, 400, 'project=all 必须返回 400');
+
+const unbound = core.bindConversationProjectWithStatus({ conversationId: 'conv-1', unbind: true });
+assert.equal(unbound.status, 200, '解绑应返回 200');
+assert.equal(unbound.body.unbound, true);
+assert.deepEqual(core.getConversationBinding('conv-1'), { rawProject: '', project: '' });
+const afterUnbind = snapshot();
+assert.equal(afterUnbind['run-conv'].project, 'workspace', '解绑后应回退到 .ai-memory 标记项目');
+
+console.log('__RESULT__' + JSON.stringify({
+  runsDir: RUNS_DIR,
+  convFile: core.CONV_PROJECTS_FILE,
+  initial,
+  afterBind,
+  afterUnbind,
+  binding: core.getConversationBinding('conv-1').project,
+  boundProject: bound.body.project,
+  missingConvStatus: missingConv.status,
+  allProjectStatus: allProject.status,
+  unbindStatus: unbound.status,
+}));
+`;
+
+test('Test 7：会话绑定、.dsh-project 锚点与 5 级归类闭环', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-recorder-conv-'));
+  const runsDir = path.join(tempRoot, '.dsh-runs');
+  const workspace = path.join(tempRoot, 'workspace');
+  const subAnchor = path.join(workspace, 'sub-anchor');
+  const subPlain = path.join(workspace, 'sub-plain');
+  const subReserved = path.join(workspace, 'sub-reserved');
+  let coreChild = null;
+  let serverChild = null;
+  try {
+    // ---- 夹具：父级 .ai-memory 标记 / 子级 .dsh-project 锚点（BOM + 空行）/ 普通子目录 ----
+    fs.mkdirSync(runsDir, { recursive: true });
+    fs.mkdirSync(path.join(workspace, '.ai-memory'), { recursive: true });
+    fs.mkdirSync(subAnchor, { recursive: true });
+    fs.mkdirSync(subPlain, { recursive: true });
+    fs.mkdirSync(subReserved, { recursive: true });
+    fs.writeFileSync(path.join(subAnchor, '.dsh-project'), '\uFEFF\n  AnchorProj  \nignored', 'utf8');
+    // 保留字锚点：all（含不同大小写）+ 未分类 + 空行，全部必须被过滤。
+    fs.writeFileSync(path.join(subReserved, '.dsh-project'), 'all\n  ALL  \n未分类\n', 'utf8');
+
+    const now = Date.now();
+    const fixtures = [
+      { runId: 'run-explicit', project: 'ExplicitProj', conversationId: 'conv-1', workDir: subAnchor, offset: -40000 },
+      { runId: 'run-conv', project: '', conversationId: 'conv-1', workDir: workspace, offset: -30000 },
+      { runId: 'run-anchor', project: '', conversationId: '', workDir: subAnchor, offset: -20000 },
+      { runId: 'run-plain', project: '', conversationId: '', workDir: subPlain, offset: -10000 },
+      { runId: 'run-reserved', project: '', conversationId: '', workDir: subReserved, offset: -5000 },
+    ];
+    for (const f of fixtures) {
+      fs.writeFileSync(path.join(runsDir, `${f.runId}.meta.json`), JSON.stringify({
+        runId: f.runId,
+        status: 'done',
+        startTime: new Date(now + f.offset).toISOString(),
+        endTime: new Date(now + f.offset + 1000).toISOString(),
+        durationMs: 1000,
+        exitCode: 0,
+        project: f.project,
+        conversationId: f.conversationId,
+        workDir: f.workDir,
+        model: 'deepseek-v4.1-flash',
+        title: f.runId,
+      }, null, 2), 'utf8');
+    }
+
+    // ---- 子部分 A：core.mjs 隔离闭环（5 级优先级 + 动态改绑/解绑）----
+    coreChild = spawn(process.execPath, ['--input-type=module', '-e', CONV_CORE_CHILD_CODE], {
+      cwd: ROOT,
+      env: {
+        ...isolatedEnv(tempRoot),
+        DSH_CORE_FILE: CORE_FILE,
+        DSH_EXPECTED_RUNS_DIR: runsDir,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const coreRun = await collectChild(coreChild, 60000);
+    assert.equal(coreRun.code, 0, `绑定 core 子进程失败 code=${coreRun.code} signal=${coreRun.signal}\n${coreRun.stderr}`);
+    assert.equal(coreRun.stderr.includes('AssertionError'), false, `绑定 core 子进程断言失败：\n${coreRun.stderr}`);
+
+    const marker = coreRun.stdout.split(/\r?\n/).find((line) => line.startsWith('__RESULT__'));
+    assert.ok(marker, `未找到绑定子进程结果标记，stdout:\n${coreRun.stdout}\nstderr:\n${coreRun.stderr}`);
+    const result = JSON.parse(marker.slice('__RESULT__'.length));
+    assert.equal(path.resolve(result.runsDir), path.resolve(runsDir), 'RUNS_DIR 必须落在隔离临时目录');
+    assert.equal(result.runsDir.startsWith(os.tmpdir()), true);
+    assert.equal(path.resolve(result.convFile), path.resolve(runsDir, 'conversation-projects.json'));
+    assert.equal(result.initial['run-explicit'].project, 'ExplicitProj');
+    assert.equal(result.initial['run-conv'].project, 'workspace');
+    assert.equal(result.initial['run-anchor'].project, 'AnchorProj');
+    assert.equal(result.initial['run-plain'].project, 'workspace');
+    assert.equal(result.initial['run-reserved'].project, 'workspace', '.dsh-project 保留字 all 必须被过滤并回退到上级 .ai-memory 标记');
+    assert.notEqual(result.initial['run-reserved'].project.toLowerCase(), 'all', '不得产生名为 all 的项目');
+    assert.equal(result.initial['run-reserved'].projectKey, 'workspace');
+    assert.equal(result.boundProject, 'ConvProj');
+    assert.equal(result.afterBind['run-conv'].project, 'ConvProj');
+    assert.equal(result.afterBind['run-explicit'].project, 'ExplicitProj');
+    assert.equal(result.missingConvStatus, 400);
+    assert.equal(result.allProjectStatus, 400);
+    assert.equal(result.unbindStatus, 200);
+    assert.equal(result.binding, '');
+    assert.equal(result.afterUnbind['run-conv'].project, 'workspace');
+
+    await stopChild(coreChild);
+    coreChild = null;
+
+    // ---- 子部分 B：server.mjs 真实 HTTP + 环境变量自动识别会话 ----
+    const port = await getFreePort();
+    assert.ok(Number.isInteger(port) && port > 0);
+    serverChild = spawn(process.execPath, [SERVER_FILE, '--port', String(port)], {
+      cwd: ROOT,
+      env: { ...isolatedEnv(tempRoot), ANTIGRAVITY_CONVERSATION_ID: 'conv-http-1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    await waitForServerReady(serverChild, port);
+    const base = `http://127.0.0.1:${port}`;
+
+    const config0 = await httpGet(`${base}/api/config`);
+    assert.equal(config0.status, 200);
+    const cfg0 = JSON.parse(config0.body);
+    assert.equal(cfg0.conversationId, 'conv-http-1', '/api/config 必须透出环境变量会话 ID');
+    assert.equal(cfg0.boundProject, '');
+    assert.equal(cfg0.rawBoundProject, '');
+
+    // 不传 conversationId，验证服务端从 ANTIGRAVITY_CONVERSATION_ID 自动识别。
+    const bindRes = await httpPostJson(`${base}/api/projects/bind-conversation`, { project: 'HttpBoundProj' });
+    assert.equal(bindRes.status, 200, `绑定必须返回 200，实际响应：${bindRes.body}`);
+    const bindJson = JSON.parse(bindRes.body);
+    assert.equal(bindJson.ok, true);
+    assert.equal(bindJson.conversationId, 'conv-http-1');
+    assert.equal(bindJson.project, 'HttpBoundProj');
+    assert.equal(bindJson.rawProject, 'HttpBoundProj');
+    assert.equal(bindJson.unbound, false);
+    assert.equal(bindJson.bindings['conv-http-1'], 'HttpBoundProj');
+
+    const config1 = await httpGet(`${base}/api/config`);
+    assert.equal(config1.status, 200);
+    const cfg1 = JSON.parse(config1.body);
+    assert.equal(cfg1.boundProject, 'HttpBoundProj', '/api/config 必须反映最新绑定');
+    assert.equal(cfg1.rawBoundProject, 'HttpBoundProj');
+
+    const unbindRes = await httpPostJson(`${base}/api/projects/bind-conversation`, { unbind: true });
+    assert.equal(unbindRes.status, 200, `解绑必须返回 200，实际响应：${unbindRes.body}`);
+    const unbindJson = JSON.parse(unbindRes.body);
+    assert.equal(unbindJson.ok, true);
+    assert.equal(unbindJson.unbound, true);
+    assert.equal(unbindJson.project, '');
+
+    const config2 = await httpGet(`${base}/api/config`);
+    assert.equal(config2.status, 200);
+    const cfg2 = JSON.parse(config2.body);
+    assert.equal(cfg2.boundProject, '', '解绑后 /api/config 的 boundProject 必须为空');
+    assert.equal(cfg2.rawBoundProject, '');
+    assert.equal(cfg2.conversationId, 'conv-http-1');
+
+    await stopChild(serverChild);
+    serverChild = null;
+
+    // ---- 子部分 C：run-dsh-watch.ps1 静态契约 ----
+    const watchScript = path.join(ROOT, 'run-dsh-watch.ps1');
+    const watchBytes = fs.readFileSync(watchScript);
+    assert.ok(watchBytes.length > 3, 'run-dsh-watch.ps1 不得为空');
+    assert.deepEqual(
+      Array.from(watchBytes.subarray(0, 3)),
+      [0xEF, 0xBB, 0xBF],
+      'run-dsh-watch.ps1 首 3 字节必须为 UTF-8 BOM',
+    );
+    const watchSrc = watchBytes.toString('utf8');
+    for (const needle of ['-BindConversation', 'ANTIGRAVITY_CONVERSATION_ID', 'conversation-projects.json', '"conversationId"']) {
+      assert.ok(watchSrc.includes(needle), `run-dsh-watch.ps1 缺少契约片段 ${needle}`);
+    }
+  } finally {
+    await stopChild(coreChild);
+    await stopChild(serverChild);
     rmrf(tempRoot);
   }
 });

@@ -11,7 +11,7 @@
 import { state, dom, $, STATUS_LABEL, isErrorStatus, errorReasonOf, reasonToneClass, emitHook } from '../core/state.js';
 import { esc, liveDuration, fmtTokens, isStalled, pctValue, hasUsage } from '../core/utils.js';
 import { matchRunQuery, modelShortName, runStatusClass } from '../data/events.js';
-import { getProjectScopedRuns, projectNameOf, projectColor, projectAggregates, projectPillHtml } from '../data/projects.js';
+import { getProjectScopedRuns, projectNameOf, projectColor, projectAggregates, projectPillHtml, PROJ_PIN_SVG } from '../data/projects.js';
 
 // ---------- 点击选任务的注入点（避免 render → store 的反向依赖） ----------
 let _onSelectRun = null;
@@ -21,12 +21,18 @@ export function setOnSelectRun(fn) {
 
 // ---------- 渲染：项目胶囊栏 ----------
 /** 项目胶囊栏：全部 (N) + 各项目；宿主当前工作区命中的项目加 ★ 并紧跟「全部」。
- *  项目数 > 4 时默认只显示前 3 个 + 「+N 更多」，点击原地展开/收起（不跳页）。 */
+ *  项目数 > 4 时默认只显示前 3 个 + 「+N 更多」，点击原地展开/收起（不跳页）。
+ *  当前对话绑定的看板即使 0 任务也占一枚胶囊，并优先留在默认可见区。 */
 const PROJ_COLLAPSED_COUNT = 3;
 export function renderProjectBar() {
   const projectBarEl = dom.projectBarEl;
   if (!projectBarEl) return;
   const aggs = projectAggregates();
+  const bound = state.boundProject;
+  // 刚绑定 / 新建的看板可能还没有任何任务 → 构造 0 任务占位条目，保证绑定态可见
+  if (bound && !aggs.some((a) => a.name === bound)) {
+    aggs.push({ name: bound, total: 0, running: 0, last: 0, isBoundZero: true });
+  }
   // 持久化筛选项对应的项目已不存在（历史被清理）→ 回退「全部」
   if (state.projectFilter !== 'all' && !aggs.some((a) => a.name === state.projectFilter)) {
     state.projectFilter = 'all';
@@ -35,6 +41,11 @@ export function renderProjectBar() {
   if (state.hostProject) {
     const i = ordered.findIndex((a) => a.name === state.hostProject);
     if (i > 0) ordered.unshift(ordered.splice(i, 1)[0]);
+  }
+  // 当前对话绑定项默认留在可见区，绝不被折进「+N 更多」
+  if (bound) {
+    const bi = ordered.findIndex((a) => a.name === bound);
+    if (bi >= PROJ_COLLAPSED_COUNT) ordered.unshift(ordered.splice(bi, 1)[0]);
   }
   // 已选项目不在前 3 时提前到可见区，避免被折进「更多」里看不见
   if (state.projectFilter !== 'all') {
@@ -49,6 +60,17 @@ export function renderProjectBar() {
     html += '<button class="proj-pill proj-more" type="button" data-more="1">' +
       (state.projExpanded ? '收起' : '+' + (ordered.length - PROJ_COLLAPSED_COUNT) + ' 更多') +
       '</button>';
+  }
+  // 能拿到会话 ID 时才出现「绑定 / 换绑对话」动作胶囊（排在「+N 更多」之后）
+  if (state.conversationId) {
+    const tip = bound
+      ? '当前对话已绑定到「' + bound + '」，点击换绑或解绑'
+      : '将当前对话派发的任务自动归类到指定看板';
+    html += '<button type="button" class="proj-pill proj-bind-btn ' + (bound ? 'is-bound-conv' : 'is-unbound') + '"' +
+        ' data-bind-conv="1" title="' + esc(tip) + '" aria-label="' + esc(tip) + '">' +
+      '<span class="pb-ico" aria-hidden="true">' + PROJ_PIN_SVG + '</span>' +
+      '<span class="pb-txt">' + (bound ? '换绑' : '+ 绑定对话') + '</span>' +
+    '</button>';
   }
   projectBarEl.innerHTML = html;
   emitHook('afterRenderProjectBar');

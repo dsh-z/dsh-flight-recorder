@@ -12,6 +12,7 @@
 // POST /api/runs/cleanup      清理历史日志：{ mode: "completed" } 或 { mode: "keep_latest", keep?: 20 }
 // POST /api/run/delete        删除单条非运行中任务：{ id }（运行中 409）
 // POST /api/projects/delete   按项目批量删除非运行中任务：{ project }（运行中跳过，清残留别名）
+// POST /api/projects/bind-conversation  会话项目绑定/解绑：{ conversationId?, project?, unbind? }
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -24,6 +25,8 @@ import {
   killRun,
   cleanupRunsWithStatus,
   renameProjectWithStatus,
+  getConversationBinding,
+  bindConversationProjectWithStatus,
   deleteRunWithStatus,
   deleteProjectRunsWithStatus,
   isValidRunId,
@@ -138,6 +141,24 @@ async function handleProjectRename(req, res) {
   }
 
   const result = renameProjectWithStatus(payload || {});
+  if (result.status === 200) notifyRunsChanged();
+  sendJson(res, result.status, result.body);
+}
+
+/** POST /api/projects/bind-conversation：会话 <-> 项目绑定持久化（project 为空或 unbind 即解绑）。 */
+async function handleConversationBind(req, res) {
+  let payload;
+  try {
+    payload = await readJsonBody(req);
+  } catch (err) {
+    const code = Number(err && err.statusCode) || 400;
+    sendJson(res, code, { ok: false, error: String(err && err.message || err) });
+    return;
+  }
+
+  const body = payload || {};
+  const conversationId = String(body.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+  const result = bindConversationProjectWithStatus({ ...body, conversationId });
   if (result.status === 200) notifyRunsChanged();
   sendJson(res, result.status, result.body);
 }
@@ -290,6 +311,15 @@ const server = http.createServer((req, res) => {
       });
       return;
     }
+    // ---- 会话项目绑定：POST /api/projects/bind-conversation ----
+    if (urlPath === '/api/projects/bind-conversation') {
+      if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method not allowed' }); return; }
+      handleConversationBind(req, res).catch((err) => {
+        console.error('[bind-conversation]', err && err.message || err);
+        if (!res.headersSent) sendJson(res, 500, { ok: false, error: '绑定失败' }); else res.end();
+      });
+      return;
+    }
     // ---- 删除单条任务：POST /api/run/delete ----
     if (urlPath === '/api/run/delete') {
       if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method not allowed' }); return; }
@@ -317,6 +347,8 @@ const server = http.createServer((req, res) => {
     }
     if (urlPath === '/api/runs') { sendJson(res, 200, { runs: listRuns(), signature: dirSignature() }); return; }
     if (urlPath === '/api/config') {
+      const conversationId = String(process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+      const binding = conversationId ? getConversationBinding(conversationId) : { project: '', rawProject: '' };
       sendJson(res, 200, {
         ok: true,
         mode: 'standalone',
@@ -324,6 +356,9 @@ const server = http.createServer((req, res) => {
         publicDir: PUBLIC_DIR,
         watchScript: fs.existsSync(WATCH_SCRIPT) ? WATCH_SCRIPT : '',
         runsHealth: getRunsReadHealth(),
+        conversationId,
+        boundProject: binding.project,
+        rawBoundProject: binding.rawProject,
       });
       return;
     }

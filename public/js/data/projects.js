@@ -68,19 +68,37 @@ export function projectAggregates() {
   return [...map.values()].sort((a, b) => b.total - a.total || b.last - a.last || a.name.localeCompare(b.name));
 }
 
-/** 单枚项目胶囊：彩点（有 running 则呼吸脉冲）+ 名称 + 计数（+ 当前工作区 ★）。 */
-export function projectPillHtml(value, label, count, running, isHost) {
+/** 图钉图标：绑定态标识。内联 SVG 跟随文字色，不依赖图标字体。 */
+export const PROJ_PIN_SVG =
+  '<svg viewBox="0 0 12 12" width="9" height="9" aria-hidden="true" focusable="false">' +
+    '<path fill="currentColor" d="M8.2 1.1 10.9 3.8 9.7 4.2 8.2 5.7 8 7.3 7.1 8.2 3.8 4.9 4.7 4 6.3 3.8 7.8 2.3Z"/>' +
+    '<path fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" d="M4.6 7.4 2.1 9.9"/>' +
+  '</svg>';
+
+/**
+ * 单枚项目胶囊：彩点（有 running 则呼吸脉冲）+ 名称 + 计数（+ 当前工作区 ★）。
+ * 与 state.boundProject 同名时追加 .is-bound 并渲染图钉徽章；
+ * isBound 显式传入时以传入值为准（供渲染层构造占位条目用）。
+ */
+export function projectPillHtml(value, label, count, running, isHost, isBound) {
   const isAll = value === 'all';
+  const bound = isAll
+    ? false
+    : (typeof isBound === 'boolean' ? isBound : (!!state.boundProject && state.boundProject === label));
   const color = isAll ? 'var(--dsh-muted)' : projectColor(label);
   const title = isAll
     ? '全部项目 · ' + count + ' 个任务'
-    : label + ' · ' + count + ' 个任务' + (running ? ' · ' + running + ' 个运行中' : '') + (isHost ? ' · 当前工作区' : '');
-  return '<button class="proj-pill' + (state.projectFilter === value ? ' active' : '') + '" type="button"' +
+    : label + ' · ' + count + ' 个任务' + (running ? ' · ' + running + ' 个运行中' : '') + (isHost ? ' · 当前工作区' : '') +
+      (bound ? ' · 当前对话已绑定' : '');
+  return '<button class="proj-pill' + (state.projectFilter === value ? ' active' : '') + (bound ? ' is-bound' : '') + '" type="button"' +
       ' data-p="' + esc(value) + '" title="' + esc(title) + '">' +
     '<i class="proj-dot' + (running > 0 ? ' is-running' : '') + '" style="background:' + color + '"></i>' +
     '<span class="pp-name">' + esc(label) + '</span>' +
     '<span class="pp-count">' + esc(count) + '</span>' +
     (isHost ? '<span class="pp-star" title="当前工作区">★</span>' : '') +
+    (bound
+      ? '<span class="pp-pin" title="当前对话已绑定到此看板，未指定 -Project 的任务将自动归入此处">' + PROJ_PIN_SVG + '</span>'
+      : '') +
   '</button>';
 }
 

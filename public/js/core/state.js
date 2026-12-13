@@ -37,6 +37,10 @@ export const state = {
   projectFilter: 'all',      // 项目筛选：'all' | 项目名（持久化 dsh_project_filter）
   groupByProject: false,     // 左侧列表：平铺 / 按项目分组（持久化 dsh_group_by_project）
   hostProject: '',           // 宿主（Antigravity）当前工作区目录名
+  mode: 'standalone',        // 运行模式（/api/config）：sidecar | standalone
+  conversationId: '',        // 宿主当前对话 ID（/api/config），空串表示拿不到会话
+  boundProject: '',          // 当前对话已绑定的看板名（未指定 -Project 的任务自动归入此处）
+  rawBoundProject: '',       // 绑定看板对应的原始目录名（rename 复用）
   projExpanded: false,       // 项目胶囊栏：超过 4 个项目时是否展开全部
   collapsedProjects: new Set(), // 按项目分组时已折叠的项目名
   modelSortKey: 'runs',      // 模型统计排序键：runs | rate | err | dur | tokens | cache

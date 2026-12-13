@@ -168,13 +168,18 @@ export const sortDesc = (r) => {
   return isNaN(st) ? 0 : st;
 };
 
+/** 上次 /api/config 同步（含失败尝试）的时间戳，用于轮询时的 8s 节流。 */
+let lastConfigSyncAt = 0;
+
 export async function fetchRuns() {
   try {
     const res = await apiFetch(API_RUNS, { cache: 'no-store' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const j = await res.json();
     state.runs = Array.isArray(j.runs) ? j.runs : [];
+    const prevSignature = state.signature;
     state.signature = runsSignature(state.runs);
+    const sigChanged = prevSignature !== state.signature;
     trackRunStatuses(state.runs);
     // 自动跟随最新运行
     const follow = $('followLatest');
@@ -192,8 +197,42 @@ export async function fetchRuns() {
     }
     renderAll();
     if (isSidecar()) setConn('ok', '实时同步');
+    // 静默按需同步绑定态：runs 变化（首次记忆 / 切换会话）或距上次同步 ≥8s 才异步补拉 /api/config。
+    // 不 await、不参与本次渲染，避免阻塞列表更新或造成胶囊栏闪烁。
+    if (sigChanged || Date.now() - lastConfigSyncAt >= 8000) {
+      void fetchRuntimeConfig({ onlyWhenChanged: true });
+    }
   } catch (e) {
     setConn('off', isSidecar() ? '同步失败：' + e.message : '拉取失败：' + e.message);
+  }
+}
+
+/**
+ * 运行期配置：GET /api/config → 模式 / 当前对话 ID / 对话绑定看板。
+ * 失败静默（旧后端无该字段时保持 state 默认值），成功后仅在绑定态变化时重绘胶囊栏，
+ * 避免轮询静默同步导致的无意义重绘抖动。
+ * @param {{ onlyWhenChanged?: boolean }} [opts] onlyWhenChanged=true 时仅字段变化才重绘
+ */
+export async function fetchRuntimeConfig(opts = {}) {
+  try {
+    lastConfigSyncAt = Date.now();
+    const res = await apiFetch('/api/config', { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const j = await res.json().catch(() => null);
+    if (!j || typeof j !== 'object') throw new Error('响应不是 JSON 对象');
+    const str = (v) => (typeof v === 'string' ? v.trim() : '');
+    const before = [state.mode, state.conversationId, state.boundProject, state.rawBoundProject].join('\u0001');
+    state.mode = str(j.mode) || 'standalone';
+    state.conversationId = str(j.conversationId);
+    state.boundProject = str(j.boundProject);
+    state.rawBoundProject = str(j.rawBoundProject);
+    const after = [state.mode, state.conversationId, state.boundProject, state.rawBoundProject].join('\u0001');
+    lastConfigSyncAt = Date.now();
+    if (!opts.onlyWhenChanged || before !== after) renderProjectBar();
+    return j;
+  } catch (e) {
+    console.warn('[dsh-config]', e && e.message ? e.message : e);
+    return null;
   }
 }
 

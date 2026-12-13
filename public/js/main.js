@@ -18,10 +18,11 @@ import {
 } from './render/views.js';
 import { renderSwimlane } from './render/analytics.js';
 import {
-  fetchRuns, loadEvents, setProjectFilter, toggleGroupByProject, killRun, cleanupHistory,
+  fetchRuns, fetchRuntimeConfig, loadEvents, setProjectFilter, toggleGroupByProject, killRun, cleanupHistory,
   connectSSE, pollTick, startPolling, exportMarkdown, focusEventSearch,
 } from './data/store.js';
 import { registerFeatures, refreshAllFeatures } from './features/index.js';
+import { openBindConvModal } from './features/project-actions.js';
 
 // ---------- 交互绑定 ----------
 function bindEvents() {
@@ -88,6 +89,13 @@ function bindEvents() {
   // 项目胶囊栏：点击切换项目筛选（联动列表 / 泳道 / 统计）
   if (dom.projectBarEl) {
     dom.projectBarEl.addEventListener('click', (e) => {
+      // 「绑定 / 换绑对话」动作胶囊：先拦截，绝不能落入下方的项目筛选逻辑
+      if (e.target.closest('[data-bind-conv]')) {
+        e.preventDefault();
+        e.stopPropagation();
+        openBindConvModal();
+        return;
+      }
       const b = e.target.closest('.proj-pill');
       if (!b) return;
       // 「+N 更多 / 收起」：原地展开或收起，不改变当前项目筛选
@@ -206,6 +214,8 @@ function boot() {
   loadNotifyPref();
   renderNotifyBtn();
   loadProjectPrefs(renderProjectBar);
+  // 运行期配置（模式 / 当前对话 ID / 绑定看板）：与首屏拉取并发，失败不影响启动
+  fetchRuntimeConfig();
   probeHostWorkspace(() => { renderProjectBar(); renderRuns(); renderRight(); });
   applyTheme(currentTheme(), false);
   wireMobileDetail();

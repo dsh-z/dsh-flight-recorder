@@ -25,13 +25,56 @@ param(
     [string]$SessionId,
     [string]$OutputFile,
     [string]$Title = "",
-    [string]$Project = ""
+    [string]$Project = "",
+    [switch]$BindConversation
 )
 
 $ErrorActionPreference = "Stop"
 $agentScript = Join-Path $env:USERPROFILE ".gemini\config\plugins\antigravity-codex-dsh-desk\scripts\run-dsh-agent.ps1"
 $runsDir = Join-Path $env:USERPROFILE ".dsh-runs"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+# 当前 Antigravity 会话 ID（用于 .meta.json 溯源与项目绑定记忆）
+$conversationId = if ($env:ANTIGRAVITY_CONVERSATION_ID) { [string]$env:ANTIGRAVITY_CONVERSATION_ID.Trim() } else { "" }
+$convProjectsFile = Join-Path $runsDir "conversation-projects.json"
+
+# 读取会话 -> 项目绑定表；文件缺失 / BOM / 解析异常一律返回空表，绝不阻断派发
+function Read-ConversationProjects {
+    try {
+        if (-not (Test-Path -LiteralPath $convProjectsFile -PathType Leaf)) { return @{} }
+        $raw = [System.IO.File]::ReadAllText($convProjectsFile, [System.Text.Encoding]::UTF8)
+        if ($null -eq $raw) { return @{} }
+        $raw = $raw.TrimStart([char]0xFEFF)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return @{} }
+        $obj = $raw | ConvertFrom-Json
+        if ($null -eq $obj) { return @{} }
+        $map = @{}
+        foreach ($prop in $obj.PSObject.Properties) {
+            if ($null -ne $prop.Value) { $map[[string]$prop.Name] = [string]$prop.Value }
+        }
+        return $map
+    } catch { return @{} }
+}
+
+# 临时文件 + 原子覆盖写回（无 BOM UTF-8，2 空格缩进）；失败仅吞掉，不影响主任务
+function Write-ConversationProjects([hashtable]$Map) {
+    $tmp = $convProjectsFile + ".tmp-" + ([Guid]::NewGuid().ToString("N").Substring(0, 8))
+    try {
+        $lines = New-Object System.Collections.Generic.List[string]
+        foreach ($k in @($Map.Keys | Sort-Object)) {
+            $lines.Add('  ' + (JsonStr ([string]$k)) + ': ' + (JsonStr ([string]$Map[$k])))
+        }
+        $text = if ($lines.Count -eq 0) { "{}`n" } else { "{`n" + ($lines -join ",`n") + "`n}`n" }
+        [System.IO.File]::WriteAllText($tmp, $text, $utf8NoBom)
+        if ([System.IO.File]::Exists($convProjectsFile)) {
+            [System.IO.File]::Replace($tmp, $convProjectsFile, $null)
+        } else {
+            [System.IO.File]::Move($tmp, $convProjectsFile)
+        }
+    } catch {
+        try { if ([System.IO.File]::Exists($tmp)) { [System.IO.File]::Delete($tmp) } } catch {}
+    }
+}
 
 function Format-WinArg([string]$Argument) {
     if ($Argument -notmatch '[\s"]') { return $Argument }
@@ -77,6 +120,7 @@ function Write-Meta([hashtable]$Meta) {
     $json.Add('  "mode": ' + (JsonStr $Meta.mode))
     $json.Add('  "workDir": ' + (JsonStr $Meta.workDir))
     $json.Add('  "project": ' + (JsonStr $Meta.project))
+    $json.Add('  "conversationId": ' + (JsonStr $(if ($Meta.conversationId) { [string]$Meta.conversationId } else { "" })))
     $json.Add('  "pid": ' + $(if ($null -eq $Meta.pid) { "null" } else { [string]$Meta.pid }))
     $json.Add('  "status": ' + (JsonStr $Meta.status))
     $json.Add('  "exitCode": ' + $(if ($null -eq $Meta.exitCode) { "null" } else { [string]$Meta.exitCode }))
@@ -186,6 +230,20 @@ if ($effectiveProvider -eq "magpie") {
 # ---- 初始化运行记录 ----
 [void][System.IO.Directory]::CreateDirectory($runsDir)
 
+# ---- 首次显式 -Project 时记忆会话绑定（已存在绑定且未传 -BindConversation 时不覆盖）----
+try {
+    if ($conversationId) {
+        $explicitProject = if ($PSBoundParameters.ContainsKey("Project")) { ([string]$Project).Trim() } else { "" }
+        if ($explicitProject -and $explicitProject -ne "all") {
+            $convMap = Read-ConversationProjects
+            if ($null -ne $convMap -and (-not $convMap.ContainsKey($conversationId) -or $BindConversation)) {
+                $convMap[$conversationId] = $explicitProject
+                Write-ConversationProjects $convMap
+            }
+        }
+    }
+} catch { }
+
 # ---- 同步 runtime.json 指针（供 /api/config 等外部消费者定位项目路径）----
 # 容错写：任何异常仅吞掉，绝不阻塞任务派发；内容一致时跳过以免并发重复写。
 try {
@@ -226,6 +284,7 @@ $meta = [ordered]@{
     mode             = $(if ($Mode) { $Mode.ToLowerInvariant() } else { "workspace-write" })
     workDir          = $(try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkDir) } catch { [string]$WorkDir })
     project          = $(if ($Project) { $Project.Trim() } else { "" })
+    conversationId   = $conversationId
     pid              = $null
     status           = "running"
     exitCode         = $null

@@ -3,6 +3,7 @@
 import { app } from '../core/app.js';
 // 删除任务后同步对比勾选态：复用 compare 面板的失效剔除 / 重绘逻辑
 import { paintCompare } from './compare.js';
+import { projectAggregates, PROJ_PIN_SVG } from '../data/projects.js';
 
 const state = app.state;
 
@@ -22,6 +23,7 @@ let renameInputEl = null;
 let renameResetBtn = null;
 let renameSaveBtn = null;
 let renameDeleteBtn = null;
+let renameBindBtn = null;
 let renameCtx = { currentName: '', rawProject: '' };
 let renameBusy = false;
 
@@ -80,6 +82,7 @@ function ensureRenameModal() {
         '<div class="rename-sub" id="renameProjSub"></div>' +
         '<input id="renameProjInput" type="text" maxlength="60" autocomplete="off" spellcheck="false"' +
           ' placeholder="输入新的项目显示名称（留空恢复默认）">' +
+        '<button type="button" id="renameProjBindBtn" class="rename-bind hidden"></button>' +
       '</div>' +
       '<div class="rename-ops">' +
         '<button type="button" id="renameProjDeleteBtn" class="rn-btn is-danger">🗑 删除该项目</button>' +
@@ -95,6 +98,7 @@ function ensureRenameModal() {
   renameResetBtn = wrap.querySelector('#renameResetBtn');
   renameSaveBtn = wrap.querySelector('#renameSaveBtn');
   renameDeleteBtn = wrap.querySelector('#renameProjDeleteBtn');
+  renameBindBtn = wrap.querySelector('#renameProjBindBtn');
 
   wrap.addEventListener('click', (e) => {
     const hit = e.target && e.target.closest ? e.target.closest('[data-rename-close]') : null;
@@ -107,6 +111,7 @@ function ensureRenameModal() {
   if (renameSaveBtn) renameSaveBtn.addEventListener('click', () => submitRename());
   if (renameResetBtn) renameResetBtn.addEventListener('click', () => submitRename(''));
   if (renameDeleteBtn) renameDeleteBtn.addEventListener('click', onDeleteProjectClick);
+  if (renameBindBtn) renameBindBtn.addEventListener('click', onRenameBindClick);
   wrap.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' || e.key === 'Esc') {
       e.preventDefault();
@@ -130,6 +135,85 @@ function setRenameBusy(busy) {
   if (renameSaveBtn) renameSaveBtn.disabled = !!busy;
   if (renameResetBtn) renameResetBtn.disabled = !!busy;
   if (renameDeleteBtn) renameDeleteBtn.disabled = !!busy;
+  if (renameBindBtn) renameBindBtn.disabled = !!busy;
+}
+
+// ================================================================
+// 功能 4.5：Antigravity 当前对话 ↔ 看板绑定（/api/projects/bind-conversation）
+// 双入口：重命名弹窗内的快捷按钮 + 胶囊栏尾部的独立绑定弹窗。
+// ================================================================
+const shortConvId = (id) => {
+  const s = String(id == null ? '' : id);
+  return s.length > 8 ? s.slice(0, 8) + '…' : s;
+};
+
+/** 提交绑定 / 解绑，返回 200 响应体；非 2xx 抛带后端 message 的 Error。 */
+async function postBindConversation(payload) {
+  const res = await app.apiFetch('/api/projects/bind-conversation', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  let j = null;
+  try { j = await res.json(); } catch { j = null; }
+  if (!res.ok) throw new Error(httpErrText(j, res));
+  return j || {};
+}
+
+/** 200 响应 → 同步 state（unbound=true 时清空绑定），返回最终绑定的看板名。 */
+function applyBindResult(j, fallbackProject) {
+  const unbound = !!(j && j.unbound === true);
+  const proj = unbound ? '' : String((j && j.project) || fallbackProject || '');
+  state.boundProject = proj;
+  state.rawBoundProject = proj ? String((j && j.rawProject) || '') : '';
+  const cid = j && typeof j.conversationId === 'string' ? j.conversationId.trim() : '';
+  if (cid) state.conversationId = cid;
+  return proj;
+}
+
+/** 绑定态变化后统一刷新：runs（连列表 / 泳道 / 统计）+ 胶囊栏。 */
+async function refreshAfterBind() {
+  await app.fetchRuns();
+  app.renderProjectBar();
+}
+
+/** 重命名弹窗内的快捷绑定按钮：文案随「当前打开的项目是否已绑定」变化。 */
+function syncRenameBindBtn() {
+  if (!renameBindBtn) return;
+  if (!state.conversationId) {
+    renameBindBtn.classList.add('hidden');
+    return;
+  }
+  const name = renameCtx.currentName;
+  const bound = !!name && !!state.boundProject && state.boundProject === name;
+  renameBindBtn.classList.remove('hidden');
+  renameBindBtn.classList.toggle('is-unbind', bound);
+  renameBindBtn.textContent = bound ? '取消当前对话绑定' : '绑定当前对话到此看板';
+  renameBindBtn.title = bound
+    ? '解除当前对话与「' + name + '」的绑定'
+    : '把当前对话派发的任务自动归入「' + name + '」';
+  renameBindBtn.disabled = false;
+}
+
+async function onRenameBindClick() {
+  const name = renameCtx.currentName;
+  if (!name || name === 'all' || renameBusy) return;
+  if (!state.conversationId) { app.toast('当前没有可用的会话 ID，无法绑定对话', true); return; }
+  const unbind = !!state.boundProject && state.boundProject === name;
+  setRenameBusy(true);
+  try {
+    const j = await postBindConversation(unbind
+      ? { unbind: true, conversationId: state.conversationId }
+      : { project: name, conversationId: state.conversationId });
+    const proj = applyBindResult(j, unbind ? '' : name);
+    closeRenameModal();
+    await refreshAfterBind();
+    app.toast(proj ? '已绑定当前对话 → 「' + proj + '」' : '已解除当前对话绑定');
+  } catch (e) {
+    app.toast('绑定失败：' + (e && e.message ? e.message : String(e)), true);
+  } finally {
+    setRenameBusy(false);
+  }
 }
 
 function openRenameModal(projName) {
@@ -153,6 +237,7 @@ function openRenameModal(projName) {
     renameResetBtn.title = hasRaw ? '恢复为原始目录名「' + rawProject + '」' : '无原始目录名可恢复';
   }
   if (renameSaveBtn) renameSaveBtn.disabled = false;
+  syncRenameBindBtn();
   if (renameModalEl) {
     renameModalEl.classList.remove('hidden');
     renameModalEl.setAttribute('aria-hidden', 'false');
@@ -198,7 +283,10 @@ async function submitRename(overrideTo) {
     const resultName = (j && (j.project || j.name)) || nextName || renameCtx.rawProject || currentName;
     const alias = j && typeof j.alias === 'boolean' ? j.alias : !!nextName;
     const wasFiltered = app.state.projectFilter === currentName;
+    const wasBound = !!state.boundProject && state.boundProject === currentName;
     closeRenameModal();
+    // 重命名的是当前对话绑定项 → 绑定名跟随新名称，避免胶囊栏出现已失效的占位
+    if (wasBound) state.boundProject = resultName || '';
     if (wasFiltered) {
       app.setProjectFilter(resultName || 'all');
     }
@@ -208,6 +296,7 @@ async function submitRename(overrideTo) {
         (state.runs || []).some((r) => renameProjectOf(r) === resultName)) {
       app.setProjectFilter(resultName);
     }
+    if (wasBound) app.renderProjectBar();
     app.toast(alias
       ? '已重命名为「' + resultName + '」'
       : '已恢复默认名称「' + resultName + '」');
@@ -229,6 +318,8 @@ function decorateProjectPills() {
   bar.querySelectorAll('.proj-pill[data-p]').forEach((pill) => {
     const projName = pill.dataset.p || '';
     if (!projName || projName === 'all' || pill.classList.contains('proj-more')) return;
+    // 0 任务占位胶囊（刚绑定的空看板）没有可改写的 run 记录，不挂重命名入口
+    if (!(state.runs || []).some((r) => r && renameProjectOf(r) === projName)) return;
 
     const edit = document.createElement('span');
     edit.className = 'proj-edit';
@@ -467,6 +558,187 @@ function onDeleteProjectClick() {
       app.toast('已删除 ' + deleted + ' 条历史记录，跳过 ' + skipped + ' 条运行中任务');
     },
   });
+}
+
+// ================================================================
+// 功能 4.6：独立绑定弹窗（#bindConvModal）—— 胶囊栏尾部「绑定 / 换绑对话」
+// 样式复用 .rename-mask / .rename-panel，保证与重命名弹窗同款磨砂质感。
+// ================================================================
+let bindModalEl = null;
+let bindSubEl = null;
+let bindQuickEl = null;
+let bindInputEl = null;
+let bindSaveBtn = null;
+let bindUnbindBtn = null;
+let bindBusy = false;
+
+function ensureBindModal() {
+  if (bindModalEl) return bindModalEl;
+  const wrap = document.createElement('div');
+  wrap.id = 'bindConvModal';
+  wrap.className = 'hidden';
+  wrap.setAttribute('role', 'dialog');
+  wrap.setAttribute('aria-modal', 'true');
+  wrap.setAttribute('aria-label', '绑定当前对话到看板');
+  wrap.setAttribute('aria-hidden', 'true');
+  wrap.innerHTML =
+    '<div class="rename-mask" data-bind-close="1"></div>' +
+    '<div class="rename-panel bind-panel" role="document">' +
+      '<div class="rename-head">' +
+        '<div class="rename-head-title"><span class="rename-ico bind-ico">' + PROJ_PIN_SVG + '</span>绑定当前对话到看板</div>' +
+        '<button type="button" id="bindConvCloseBtn" class="rename-close" title="关闭（Esc）" aria-label="关闭">✕</button>' +
+      '</div>' +
+      '<div class="rename-body">' +
+        '<div class="rename-sub" id="bindConvSub"></div>' +
+        '<div class="bind-quick-list" id="bindConvQuick" role="group" aria-label="快速选择看板"></div>' +
+        '<input id="bindConvInput" type="text" maxlength="60" autocomplete="off" spellcheck="false"' +
+          ' placeholder="输入看板名（可新建），或从上方快速选择">' +
+      '</div>' +
+      '<div class="rename-ops">' +
+        '<button type="button" id="bindConvUnbindBtn" class="rn-btn is-danger hidden">解绑对话</button>' +
+        '<button type="button" id="bindConvCancelBtn" class="rename-btn">取消</button>' +
+        '<button type="button" id="bindConvSaveBtn" class="rename-btn rename-primary">保存绑定</button>' +
+      '</div>' +
+    '</div>';
+  document.body.appendChild(wrap);
+  bindModalEl = wrap;
+  bindSubEl = wrap.querySelector('#bindConvSub');
+  bindQuickEl = wrap.querySelector('#bindConvQuick');
+  bindInputEl = wrap.querySelector('#bindConvInput');
+  bindSaveBtn = wrap.querySelector('#bindConvSaveBtn');
+  bindUnbindBtn = wrap.querySelector('#bindConvUnbindBtn');
+
+  wrap.addEventListener('click', (e) => {
+    if (bindBusy) return;
+    if (e.target && e.target.closest && e.target.closest('[data-bind-close]')) { closeBindModal(); return; }
+    const q = e.target && e.target.closest ? e.target.closest('.bind-quick') : null;
+    if (!q) return;
+    if (bindInputEl) bindInputEl.value = q.dataset.q || '';
+    renderBindQuick();
+    if (bindInputEl) { try { bindInputEl.focus({ preventScroll: true }); } catch { /* 忽略 */ } }
+  });
+  const closeBtn = wrap.querySelector('#bindConvCloseBtn');
+  if (closeBtn) closeBtn.addEventListener('click', closeBindModal);
+  const cancelBtn = wrap.querySelector('#bindConvCancelBtn');
+  if (cancelBtn) cancelBtn.addEventListener('click', closeBindModal);
+  if (bindSaveBtn) bindSaveBtn.addEventListener('click', () => submitBind(false));
+  if (bindUnbindBtn) bindUnbindBtn.addEventListener('click', () => submitBind(true));
+  if (bindInputEl) bindInputEl.addEventListener('input', renderBindQuick);
+  wrap.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' || e.key === 'Esc') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeBindModal();
+      return;
+    }
+    if (e.key === 'Enter' && e.target === bindInputEl) {
+      e.preventDefault();
+      e.stopPropagation();
+      submitBind(false);
+    }
+  });
+  return wrap;
+}
+
+function setBindBusy(busy) {
+  bindBusy = !!busy;
+  if (!bindModalEl) return;
+  bindModalEl.classList.toggle('is-busy', bindBusy);
+  ['#bindConvSaveBtn', '#bindConvUnbindBtn', '#bindConvCancelBtn', '#bindConvCloseBtn'].forEach((sel) => {
+    const btn = bindModalEl.querySelector(sel);
+    if (btn) btn.disabled = bindBusy;
+  });
+  if (bindInputEl) bindInputEl.disabled = bindBusy;
+}
+
+/** 快速选择区：当前绑定项置顶高亮，其余按任务数排序；输入框有值时以输入框为准。 */
+function renderBindQuick() {
+  if (!bindQuickEl) return;
+  const bound = state.boundProject;
+  const names = [];
+  const seen = new Set();
+  if (bound) { names.push(bound); seen.add(bound); }
+  for (const a of projectAggregates()) {
+    if (!a || !a.name || seen.has(a.name)) continue;
+    seen.add(a.name);
+    names.push(a.name);
+  }
+  if (!names.length) {
+    bindQuickEl.innerHTML = '<span class="bind-quick-empty">还没有任何看板，直接输入名称即可新建</span>';
+    return;
+  }
+  const picked = String(bindInputEl ? bindInputEl.value : '').trim() || bound;
+  bindQuickEl.innerHTML = names.slice(0, 24).map((n) =>
+    '<button type="button" class="bind-quick' + (n === picked ? ' active' : '') + (n === bound ? ' is-current' : '') + '"' +
+      ' data-q="' + app.esc(n) + '" title="' + app.esc(n === bound ? n + '（当前绑定）' : n) + '">' +
+      '<span class="bq-name">' + app.esc(n) + '</span>' +
+      (n === bound ? '<span class="bq-pin" aria-hidden="true">' + PROJ_PIN_SVG + '</span>' : '') +
+    '</button>').join('');
+}
+
+export function openBindConvModal() {
+  if (!state.conversationId) {
+    app.toast('当前没有可用的会话 ID，无法绑定对话', true);
+    return;
+  }
+  ensureBindModal();
+  const bound = state.boundProject;
+  if (bindSubEl) {
+    bindSubEl.innerHTML = '会话 <b>' + app.esc(shortConvId(state.conversationId)) + '</b>' +
+      (bound
+        ? '<span class="rename-raw">已绑定：' + app.esc(bound) + '</span>'
+        : '<span class="rename-raw">未绑定 · 未指定 -Project 的任务将自动归入所选看板</span>');
+  }
+  if (bindInputEl) { bindInputEl.value = bound || ''; bindInputEl.disabled = false; }
+  if (bindUnbindBtn) bindUnbindBtn.classList.toggle('hidden', !bound);
+  if (bindSaveBtn) bindSaveBtn.disabled = false;
+  renderBindQuick();
+  bindModalEl.classList.remove('hidden');
+  bindModalEl.setAttribute('aria-hidden', 'false');
+  requestAnimationFrame(() => {
+    if (!bindModalEl || bindModalEl.classList.contains('hidden') || !bindInputEl) return;
+    try { bindInputEl.focus({ preventScroll: true }); bindInputEl.select(); }
+    catch { try { bindInputEl.focus(); } catch { /* 忽略 */ } }
+  });
+}
+
+function closeBindModal() {
+  if (!bindModalEl) return;
+  bindModalEl.classList.add('hidden');
+  bindModalEl.setAttribute('aria-hidden', 'true');
+}
+
+/** 保存绑定 / 解绑对话：成功后写回 state、刷新 runs 与胶囊栏并 toast。 */
+async function submitBind(unbind) {
+  if (bindBusy) return;
+  const convId = state.conversationId;
+  if (!convId) { app.toast('当前没有可用的会话 ID，无法绑定对话', true); return; }
+  const next = String(bindInputEl ? bindInputEl.value : '').trim();
+  if (!unbind && !next) {
+    app.toast('请选择或输入要绑定的看板名称', true);
+    if (bindInputEl) { try { bindInputEl.focus({ preventScroll: true }); } catch { /* 忽略 */ } }
+    return;
+  }
+  const prevBound = state.boundProject;
+  setBindBusy(true);
+  try {
+    const j = await postBindConversation(unbind
+      ? { unbind: true, conversationId: convId }
+      : { project: next, conversationId: convId });
+    const proj = applyBindResult(j, unbind ? '' : next);
+    closeBindModal();
+    await refreshAfterBind();
+    // 解绑后原 0 任务占位看板消失且筛选正停在它上面 → 回退「全部」
+    if (!proj && prevBound && state.projectFilter === prevBound &&
+        !(state.runs || []).some((r) => renameProjectOf(r) === prevBound)) {
+      app.setProjectFilter('all');
+    }
+    app.toast(proj ? '已绑定当前对话 → 「' + proj + '」' : '已解除当前对话绑定');
+  } catch (e) {
+    app.toast('绑定失败：' + (e && e.message ? e.message : String(e)), true);
+  } finally {
+    setBindBusy(false);
+  }
 }
 
 // ================================================================

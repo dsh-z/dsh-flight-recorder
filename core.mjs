@@ -4,6 +4,8 @@
 //
 // 导出：RUNS_DIR / ID_RE / dirSignature() / listRuns() / loadEvents(runId) /
 //       killRun(runId) / cleanupRuns(payload) / isValidRunId(id) / resolveProjectInfo(meta)
+//       CONV_PROJECTS_FILE / loadConversationProjects() / saveConversationProjects(map) /
+//       getConversationBinding(conversationId) / bindConversationProjectWithStatus(payload)
 // 另导出给 HTTP 传输层复用的辅助面：getRuns()（指纹缓存）/ takeRunsChanges() /
 //       invalidateRuns() / cleanupRunsWithStatus(payload)
 //       deleteRunWithStatus(payload) / deleteProjectRunsWithStatus(payload)
@@ -34,6 +36,8 @@ const TEXT_EXTS = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg']);
 let lastRunsReadError = null;
 /** 项目别名映射文件：rawProject -> 自定义项目名 */
 const ALIASES_FILE = path.join(RUNS_DIR, 'project-aliases.json');
+/** 会话项目绑定文件：conversationId -> rawProject */
+export const CONV_PROJECTS_FILE = path.join(RUNS_DIR, 'conversation-projects.json');
 /** 无新事件超过该时长即判定 stalled（前端黄灯预警） */
 export const STALL_MS = 60 * 1000;
 /** pid 缺失的 running 任务：距 startTime 与最后事件均超该时长才自愈 */
@@ -203,6 +207,77 @@ export function saveProjectAliases(map) {
   fs.writeFileSync(ALIASES_FILE, JSON.stringify(aliases, null, 2), { encoding: 'utf8' });
 }
 
+/** 读取会话 -> 项目绑定：文件缺失/损坏返回 {}；仅保留非空字符串键与 trim 后非空值。 */
+export function loadConversationProjects() {
+  let data;
+  try { data = JSON.parse(readText(CONV_PROJECTS_FILE)); } catch { return {}; }
+  const bindings = {};
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return bindings;
+  for (const [key, value] of Object.entries(data)) {
+    if (typeof key !== 'string' || !key) continue;
+    if (typeof value !== 'string') continue;
+    const project = value.trim();
+    if (project) bindings[key] = project;
+  }
+  return bindings;
+}
+
+/** 写入会话 -> 项目绑定（UTF-8、2 空格缩进；确保运行目录存在）。 */
+export function saveConversationProjects(map) {
+  const bindings = map && typeof map === 'object' && !Array.isArray(map) ? map : {};
+  fs.mkdirSync(RUNS_DIR, { recursive: true });
+  fs.writeFileSync(CONV_PROJECTS_FILE, JSON.stringify(bindings, null, 2), { encoding: 'utf8' });
+}
+
+/** 查询单个会话的项目绑定：{ rawProject, project }（未绑定均为空串，project 已应用别名）。 */
+export function getConversationBinding(conversationId) {
+  const id = String(conversationId || '').trim();
+  const raw = id ? String(loadConversationProjects()[id] || '').trim() : '';
+  if (!raw) return { rawProject: '', project: '' };
+  const aliases = loadProjectAliases();
+  return { rawProject: raw, project: aliases[raw] || raw };
+}
+
+/**
+ * 会话项目绑定/解绑（持久化到 conversation-projects.json）。
+ * payload：{ conversationId, project, unbind? }；project 为空或 unbind=true 即解绑。
+ * @returns {{status:number, body:object}}
+ */
+export function bindConversationProjectWithStatus(payload = {}) {
+  const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+  const conversationId = String(p.conversationId || '').trim();
+  if (!conversationId || /[\s\u0000-\u001F\u007F]/.test(conversationId) || conversationId.length > 128) {
+    return { status: 400, body: { error: 'invalid_conversation_id', message: '缺少或无效的 conversationId' } };
+  }
+
+  const map = loadConversationProjects();
+  const project = String(p.project ?? '').trim();
+  if (p.unbind === true || project === '') {
+    if (Object.prototype.hasOwnProperty.call(map, conversationId)) {
+      delete map[conversationId];
+      saveConversationProjects(map);
+      invalidateRuns();
+    }
+    return {
+      status: 200,
+      body: { ok: true, conversationId, project: '', rawProject: '', unbound: true, bindings: map },
+    };
+  }
+
+  if (project === 'all' || project.length > 60) {
+    return { status: 400, body: { error: 'invalid_project', message: '项目名称不能为空、all 或超过 60 字符' } };
+  }
+  map[conversationId] = project;
+  saveConversationProjects(map);
+  const aliases = loadProjectAliases();
+  const displayProject = aliases[project] || project;
+  invalidateRuns();
+  return {
+    status: 200,
+    body: { ok: true, conversationId, project: displayProject, rawProject: project, unbound: false, bindings: map },
+  };
+}
+
 /** runId 合法性判定（独立服务端与 Sidecar 共用的唯一入口）。 */
 export function isValidRunId(id) {
   return typeof id === 'string' && ID_RE.test(id) && !id.includes('..');
@@ -217,6 +292,7 @@ export function dirSignature() {
     }
   }
   try { const s = fs.statSync(ALIASES_FILE); parts.push('project-aliases.json:' + s.size + ':' + s.mtimeMs); } catch { /* 未配置 */ }
+  try { const s = fs.statSync(CONV_PROJECTS_FILE); parts.push('conversation-projects.json:' + s.size + ':' + s.mtimeMs); } catch { parts.push('conversation-projects.json:missing'); }
   return parts.join('|');
 }
 
@@ -425,8 +501,10 @@ function computeStalled(run, now) {
 
 // ---------------------------------------------------------------------------
 // 项目归类（projectName / projectKey）
-// 判定优先级：① meta.project → ② workDir 向上最多 4 层寻找含 .git / .ai-memory 的目录
-// → ③ workDir 末段目录名 → ④ 未分类。同批任务再按「最短祖先路径」做子目录二次归并。
+// 判定优先级：① meta.project → ② 会话绑定（conversation-projects.json）
+// → ③ workDir 向上最多 4 层查找 .dsh-project 锚点文件
+// → ④ workDir 向上最多 4 层寻找含 .git / .ai-memory 的目录
+// → ⑤ workDir 末段目录名 → 未分类。同批任务再按「最短祖先路径」做子目录二次归并。
 // 标记探测结果按目录缓存，避免同一祖先被反复 statSync。
 // ---------------------------------------------------------------------------
 const PROJECT_MARKERS = ['.git', '.ai-memory'];
@@ -493,15 +571,60 @@ function findProjectMarkerRoot(dir) {
   return '';
 }
 
-/** 单条 run 的归类推导结果（含内部 path/explicit，供同批二次归并使用）。 */
-function deriveProjectEntry(meta) {
+/** 从 dir 起向上最多 PROJECT_ASCEND_LIMIT 层查找 `.dsh-project` 普通文件，取首行非空文本（≤ 60 字符）。 */
+function findDshProjectAnchor(dir) {
+  let cur = dir;
+  for (let depth = 0; depth <= PROJECT_ASCEND_LIMIT; depth++) {
+    const file = joinProbePath(cur, '.dsh-project');
+    try {
+      if (fs.statSync(file).isFile()) {
+        const lines = readText(file).split(/\r?\n/);
+        for (const raw of lines) {
+          const line = raw.trim();
+          if (!line) continue;
+          // 保留字（看板筛选关键字 all / 中文「未分类」）绝不能作为项目名，否则会与筛选冲突。
+          if (line.toLowerCase() === 'all' || line === PROJECT_UNCATEGORIZED_NAME) continue;
+          return line.length > 60 ? line.slice(0, 60).trim() : line;
+        }
+        return '';
+      }
+    } catch { /* 该层无锚点文件 */ }
+    const parent = projectParentDir(cur);
+    if (!parent || parent === cur) return '';
+    cur = parent;
+  }
+  return '';
+}
+
+/**
+ * 单条 run 的归类推导结果（含内部 path/explicit，供同批二次归并使用）。
+ * 5 级优先级：meta.project → 会话绑定 → .dsh-project 锚点 → .git/.ai-memory → workDir 末段。
+ * @param {object} meta 运行元数据
+ * @param {object} [convMap] 会话绑定映射（缺省时按需读取）
+ */
+function deriveProjectEntry(meta, convMap) {
   const explicit = meta && typeof meta.project === 'string' ? meta.project.trim() : '';
   if (explicit) {
     return { explicit: true, path: '', projectName: explicit, projectKey: explicit.toLowerCase() };
   }
+
+  const conversationId = String((meta && meta.conversationId) || '').trim();
+  if (conversationId) {
+    const bindings = convMap && typeof convMap === 'object' ? convMap : loadConversationProjects();
+    const bound = bindings && typeof bindings[conversationId] === 'string' ? bindings[conversationId].trim() : '';
+    if (bound) {
+      // explicit: true — 防止 mergeProjectEntries 把它按 workDir 吞并回父工作区。
+      return { explicit: true, path: '', projectName: bound, projectKey: bound.toLowerCase() };
+    }
+  }
+
   const dir = normalizeProjectDir(meta && meta.workDir);
   if (!dir) {
     return { explicit: false, path: '', projectName: PROJECT_UNCATEGORIZED_NAME, projectKey: PROJECT_UNCATEGORIZED_KEY };
+  }
+  const anchorName = findDshProjectAnchor(dir);
+  if (anchorName) {
+    return { explicit: true, path: '', projectName: anchorName, projectKey: anchorName.toLowerCase() };
   }
   const root = findProjectMarkerRoot(dir);
   const name = dirBaseName(root || dir);
@@ -535,11 +658,13 @@ function mergeProjectEntries(entries) {
 }
 
 /**
- * 单条 run 的项目归类（meta.project → workDir 标记目录 → workDir 末段 → 未分类）。
+ * 单条 run 的项目归类（meta.project → 会话绑定 → .dsh-project 锚点 → workDir 标记目录 → 末段 → 未分类）。
+ * @param {object} meta 运行元数据
+ * @param {object} [convMap] 会话绑定映射；缺省时内部按需读取 conversation-projects.json
  * @returns {{projectName: string, projectKey: string}}
  */
-export function resolveProjectInfo(meta) {
-  const entry = deriveProjectEntry(meta);
+export function resolveProjectInfo(meta, convMap) {
+  const entry = deriveProjectEntry(meta, convMap);
   return { projectName: entry.projectName, projectKey: entry.projectKey };
 }
 
@@ -547,6 +672,7 @@ export function resolveProjectInfo(meta) {
 function loadRuns() {
   const runs = [];
   const projectEntries = [];
+  const convMap = loadConversationProjects();
   for (const name of listMetaFiles()) {
     const file = path.join(RUNS_DIR, name);
     let meta;
@@ -558,10 +684,11 @@ function loadRuns() {
     maybeHealRun(meta, runId, scan);
     const lastEventTime = resolveLastEventTime(scan, meta);
     const lastMs = parseTimeMs(lastEventTime);
-    const project = deriveProjectEntry(meta);
+    const project = deriveProjectEntry(meta, convMap);
     projectEntries.push(project);
     runs.push({
       ...meta,
+      conversationId: String(meta.conversationId || '').trim(),
       projectName: project.projectName,
       projectKey: project.projectKey,
       eventCount: scan.eventCount,
