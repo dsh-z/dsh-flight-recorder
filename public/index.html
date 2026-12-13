@@ -224,10 +224,28 @@
       }
     });
 
+    /* 启动诊断参数：预加载桥状态 + 当前协议，异常文案尾部附带，便于一次定位
+       「沙盒缺 preload / 宿主桥未就绪 / file: 协议直开」三类环境问题。 */
+    function bootDiag() {
+      return (window.__dshPreloadMissing ? 'preload缺失' : (window.sidecar ? 'preload就绪' : '无preload')) +
+        ' | ' + location.protocol;
+    }
+
+    /* 未处理 Promise 拒绝（模块动态导入失败 / 启动链漏 catch）同样直达页面：
+       仅在 boot 未完成时接管，提取 ev.reason 附在诊断文案后，不掩盖具体原因。 */
+    window.addEventListener('unhandledrejection', function (ev) {
+      if (window.__dshBooted) return;
+      var reason = ev && ev.reason;
+      var detail = reason && reason.message ? reason.message : (typeof reason === 'string' ? reason : '');
+      window.__dshShowBootError(
+        '前端模块未就绪或加载被中断（' + bootDiag() + '），请点击右上 ↻ 重载页面' + (detail ? '：' + detail : '')
+      );
+    });
+
     /* 3.5s 超时自检：模块被网络 / 缓存 / 网关拦截时立刻暴露异常 */
     setTimeout(function () {
       if (!window.__dshBooted) {
-        window.__dshShowBootError('前端模块未就绪或加载被中断，请点击右上 ↻ 重载页面');
+        window.__dshShowBootError('前端模块未就绪或加载被中断（' + bootDiag() + '），请点击右上 ↻ 重载页面');
       }
     }, 3500);
   })();

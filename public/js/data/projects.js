@@ -144,18 +144,20 @@ export function setHostProjectFromUris(uris, onHostProjectChange) {
   }
 }
 
-/** Antigravity 预加载桥若提供 getWorkspaceUris / getWorkspaceFolders，则启动时主动取一次。 */
+/** Antigravity 预加载桥若提供 getWorkspaceUris / getWorkspaceFolders，则启动时主动取一次。
+ *  宿主 bridge 为 proxy 时属性读取 / 方法探测可能同步抛错，全部收进 try，
+ *  绝不让探测异常逃逸到 boot() 打断首屏启动。 */
 export function probeHostWorkspace(onHostProjectChange) {
-  const sc = window.sidecar;
-  if (!sc) return;
-  let fn = null;
-  if (typeof sc.getWorkspaceUris === 'function') fn = () => sc.getWorkspaceUris();
-  else if (typeof sc.getWorkspaceFolders === 'function') fn = () => sc.getWorkspaceFolders();
-  if (!fn) return;
   try {
+    const sc = window.sidecar;
+    if (!sc) return;
+    let fn = null;
+    if (typeof sc.getWorkspaceUris === 'function') fn = () => sc.getWorkspaceUris();
+    else if (typeof sc.getWorkspaceFolders === 'function') fn = () => sc.getWorkspaceFolders();
+    if (!fn) return;
     const res = fn();
     if (res && typeof res.then === 'function') {
       res.then((uris) => setHostProjectFromUris(uris, onHostProjectChange)).catch(() => {});
     } else setHostProjectFromUris(res, onHostProjectChange);
-  } catch { /* 宿主未实现，静默忽略 */ }
+  } catch { /* 宿主未实现 / proxy 同步抛错：静默忽略 */ }
 }

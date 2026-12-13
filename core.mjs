@@ -9,6 +9,7 @@
 // 另导出给 HTTP 传输层复用的辅助面：getRuns()（指纹缓存）/ takeRunsChanges() /
 //       invalidateRuns() / cleanupRunsWithStatus(payload)
 //       deleteRunWithStatus(payload) / deleteProjectRunsWithStatus(payload)
+// 末尾再导出 buildSidecarHtml(publicDir)：Sidecar 单文件前端打包（内联 6 CSS + 17 ESM IIFE）。
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -1305,3 +1306,6 @@ export async function checkSystemHealth(options = {}) {
     gatewayBlocks: { total: totalBlocks, recent: recentBlocks },
   };
 }
+
+// Sidecar 单文件前端打包（零依赖，仅内存生成）：见 sidecar-bundle.mjs。
+export { buildSidecarHtml } from './sidecar-bundle.mjs';

@@ -1,6 +1,6 @@
 // tests/recorder.test.mjs — DSH 飞行记录仪端到端回归测试（零第三方依赖，仅 Node 内置模块）
 // 覆盖：静态资源安全边界 / 前端 ESM 依赖图 / core 数据层隔离闭环 / 双端路由一致性 /
-//       健康检查容错与假网关 / server.mjs 真实 HTTP 冒烟。
+//       健康检查容错与假网关 / server.mjs 真实 HTTP 冒烟 / Sidecar 单文件打包与接口 CORS 约束。
 // 铁律：Test 3 与 Test 6 一律把 USERPROFILE、HOME 指向临时目录，绝不读写用户真实 ~/.dsh-runs。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import vm from 'node:vm';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -15,6 +16,7 @@ import {
   resolvePublicAsset,
   readPublicAsset,
   checkSystemHealth,
+  buildSidecarHtml,
 } from '../core.mjs';
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -885,5 +887,107 @@ test('Test 7：会话绑定、.dsh-project 锚点与 5 级归类闭环', async (
     await stopChild(coreChild);
     await stopChild(serverChild);
     rmrf(tempRoot);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Test 8：Sidecar 单文件打包输出与接口 CORS 约束
+// 目标：把 sidecar-bundle.mjs 的打包契约锁进 CI —— 零外部 CSS / 零 ESM 模块图、
+//       唯一内联 <style>/<script>、合并保序（tokens.css 在 features.css 之前）、
+//       打包 JS 语法零错误、缓存稳定；并静态审计插件侧所有 app.api 出口必须走
+//       jsonOk / jsonError（裸对象出口拿不到响应头 → API 响应丢失 CORS）。
+// 铁律：本测试纯内存 / 纯文件读取，零子进程、零浏览器、零网络，绝不落盘。
+// ---------------------------------------------------------------------------
+test('Test 8：Sidecar 单文件打包输出与接口 CORS 约束', () => {
+  // ---- 1) 打包页整体形态：单文件 HTML，外部样式表与 ESM 模块图必须完全消除 ----
+  const html = buildSidecarHtml(PUBLIC_DIR);
+  assert.equal(typeof html, 'string', 'buildSidecarHtml 必须返回字符串');
+  assert.ok(html.startsWith('<!DOCTYPE html>'), '打包页必须以 <!DOCTYPE html> 开头');
+  assert.ok(html.includes('DSH 飞行记录仪'), '打包页必须保留看板标题');
+  assert.equal(html.includes('<link rel="stylesheet"'), false, '打包页不得残留任何外部样式表 <link rel="stylesheet"');
+  assert.equal(
+    /<script\b[^>]*\btype=["']module["']/.test(html),
+    false,
+    '打包页不得残留 <script type="module">（ESM 模块图已被 IIFE 打包取代）',
+  );
+
+  // ---- 2) 预加载桥与原生启动兜底脚本必须原样保留 ----
+  for (const needle of ['/preload.js', 'window.__dshBooted', 'bootDiag', 'unhandledrejection']) {
+    assert.ok(html.includes(needle), `打包页必须保留启动兜底契约片段 ${needle}`);
+  }
+
+  // ---- 3) CSS：唯一 <style> 内联块，按页面原顺序合并（tokens.css 必须先于 features.css）----
+  const styleOpen = '<style data-sidecar-bundled="css">';
+  assert.equal(html.split(styleOpen).length - 1, 1, `打包页必须且只能有 1 个 ${styleOpen}`);
+  const cssStart = html.indexOf(styleOpen) + styleOpen.length;
+  const cssEnd = html.indexOf('</style>', cssStart);
+  assert.ok(cssStart > styleOpen.length && cssEnd > cssStart, '未找到内联 CSS 的闭合 </style>');
+  const cssText = html.slice(cssStart, cssEnd);
+  assert.ok(cssText.includes(':root'), '内联 CSS 必须包含 tokens.css 的 :root 主题变量块');
+  for (const token of ['--dsh-bg:', '--dsh-card:', '--dsh-text:']) {
+    assert.ok(cssText.includes(token), `内联 CSS 缺少 tokens.css 变量 ${token}`);
+  }
+  const tokenIdx = cssText.indexOf('--dsh-bg:');
+  // .cmp-slot-title 仅存在于 features.css（其余 5 个样式表零命中），可作合并顺序的稳定哨兵。
+  const featuresIdx = cssText.indexOf('.cmp-slot-title');
+  assert.ok(featuresIdx > 0, '内联 CSS 缺少 features.css 专属样式（.cmp-slot-title）');
+  assert.ok(
+    tokenIdx >= 0 && tokenIdx < featuresIdx,
+    `CSS 合并顺序错误：tokens.css 变量（index=${tokenIdx}）必须早于 features.css 样式（index=${featuresIdx}）`,
+  );
+
+  // ---- 4) JS：唯一 <script> 内联块，提取内部代码做真实语法校验（零 SyntaxError）----
+  const scriptOpen = '<script data-sidecar-bundled="js">';
+  assert.equal(html.split(scriptOpen).length - 1, 1, `打包页必须且只能有 1 个 ${scriptOpen}`);
+  const jsStart = html.indexOf(scriptOpen) + scriptOpen.length;
+  const jsEnd = html.indexOf('</script>', jsStart);
+  assert.ok(jsStart > scriptOpen.length && jsEnd > jsStart, '未找到内联 JS 的闭合 </script>');
+  const bundledJs = html.slice(jsStart, jsEnd);
+  assert.ok(bundledJs.length > 1000, `打包 JS 体积异常（${bundledJs.length} 字节）`);
+  assert.ok(bundledJs.trimStart().startsWith('(function ()'), '打包 JS 必须是隔离作用域经典 IIFE');
+  assert.ok(bundledJs.trimEnd().endsWith('})();'), '打包 JS 必须有 IIFE 自执行收尾');
+  assert.doesNotThrow(
+    () => new vm.Script(bundledJs, { filename: 'sidecar-bundle.js' }),
+    '打包 JS 必须通过 vm.Script 语法校验（零 SyntaxError）',
+  );
+
+  // ---- 5) 模块改写：入口以 __req 键注册并被调用，顶层 import / export 声明零残留 ----
+  assert.ok(bundledJs.includes('__req("js/main.js")'), '打包 JS 必须通过 __req("js/main.js") 调用入口');
+  assert.ok(bundledJs.includes('__def("js/main.js"'), '打包 JS 必须通过 __def("js/main.js") 注册入口模块');
+  assert.equal(/^\s*import\s/m.test(bundledJs), false, '打包 JS 不得残留顶层 import 声明');
+  assert.equal(/^\s*export\s/m.test(bundledJs), false, '打包 JS 不得残留顶层 export 声明');
+
+  // ---- 6) 缓存稳定：签名未变时重复调用必须逐字节一致 ----
+  assert.equal(buildSidecarHtml(PUBLIC_DIR), html, '连续两次 buildSidecarHtml 结果必须一致（缓存稳定）');
+
+  // ---- 7) 插件侧静态审计：所有 app.api 出口必须走 jsonOk / jsonError，禁止裸对象 ----
+  if (fs.existsSync(PLUGIN_SIDECAR)) {
+    const sidecarSrc = fs.readFileSync(PLUGIN_SIDECAR, 'utf8');
+    for (const needle of ['buildSidecarHtml', 'serveBundledIndex', 'API_CORS_HEADERS', 'jsonOk(', 'X-Sidecar-Token']) {
+      assert.ok(sidecarSrc.includes(needle), `sidecar.mjs 缺少 CORS / 打包契约片段 ${needle}`);
+    }
+    const apiHeadRe = /app\.api\(\s*(['"])([^'"]+)\1/g;
+    const blocks = [];
+    for (const m of sidecarSrc.matchAll(apiHeadRe)) {
+      blocks.push({ route: m[2], start: m.index });
+    }
+    assert.ok(blocks.length >= 10, `sidecar.mjs 的 app.api 注册块数量异常：${blocks.length}`);
+    const routesTail = sidecarSrc.indexOf('await app.run()');
+    blocks.forEach((block, i) => {
+      const stop = i + 1 < blocks.length
+        ? blocks[i + 1].start
+        : (routesTail > block.start ? routesTail : sidecarSrc.length);
+      const body = sidecarSrc.slice(block.start, stop);
+      assert.equal(
+        /\breturn\s*\{/.test(body),
+        false,
+        `sidecar.mjs ${block.route} 出现裸对象 return {...}：拿不到响应头会丢失 CORS，必须改用 jsonOk/jsonError`,
+      );
+      assert.match(
+        body,
+        /json(?:Ok|Error)\(/,
+        `sidecar.mjs ${block.route} 出口未走 jsonOk / jsonError 包装`,
+      );
+    });
   }
 });
