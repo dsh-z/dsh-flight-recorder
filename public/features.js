@@ -813,6 +813,250 @@
   });
 
   // ================================================================
+  // 功能 4：项目胶囊重命名（右键 / 悬停 ✎ → 轻量自定义磨砂弹窗）
+  // 禁用 window.prompt（Sidecar WebView 会拦截），全部走页内弹层。
+  // ================================================================
+  let renameModalEl = null;
+  let renameSubEl = null;
+  let renameInputEl = null;
+  let renameResetBtn = null;
+  let renameSaveBtn = null;
+  let renameCtx = { currentName: '', rawProject: '' };
+  let renameBusy = false;
+
+  /** 与 app.js projectNameOf 同规则：projectName 优先，缺失时 workDir 末级目录名兜底。 */
+  function renameProjectOf(r) {
+    if (!r) return '未分类';
+    if (typeof r.projectName === 'string' && r.projectName.trim()) return r.projectName.trim();
+    return renamePathTail(r.workDir) || '未分类';
+  }
+
+  /** 目录末级名：兼容 Windows 反斜杠 / POSIX 斜杠 / 末尾分隔符。 */
+  function renamePathTail(p) {
+    const s = String(p == null ? '' : p).trim().replace(/[\\/]+$/, '');
+    if (!s) return '';
+    const parts = s.split(/[\\/]+/).filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : '';
+  }
+
+  /**
+   * 取项目的「原始目录名」：后端若下发 rawProject 优先；
+   * 旧后端无该字段时，用 workDir 末级目录名兜底（仅在它与显示名不同时才算别名）。
+   */
+  function rawProjectOf(name) {
+    const runs = state.runs || [];
+    for (const r of runs) {
+      if (!r || renameProjectOf(r) !== name) continue;
+      const direct = r.rawProject || r.rawProjectName || r.projectRaw;
+      if (typeof direct === 'string' && direct.trim() && direct.trim() !== name) return direct.trim();
+    }
+    for (const r of runs) {
+      if (!r || renameProjectOf(r) !== name) continue;
+      const tail = renamePathTail(r.workDir);
+      if (tail && tail !== name) return tail;
+    }
+    return '';
+  }
+
+  /** 动态创建弹窗（只建一次），挂到 body 避免被侧栏 overflow 裁切。 */
+  function ensureRenameModal() {
+    if (renameModalEl) return renameModalEl;
+    const wrap = document.createElement('div');
+    wrap.id = 'renameProjModal';
+    wrap.className = 'hidden';
+    wrap.setAttribute('role', 'dialog');
+    wrap.setAttribute('aria-modal', 'true');
+    wrap.setAttribute('aria-label', '重命名项目');
+    wrap.setAttribute('aria-hidden', 'true');
+    wrap.innerHTML =
+      '<div class="rename-mask" data-rename-close="1"></div>' +
+      '<div class="rename-panel" role="document">' +
+        '<div class="rename-head">' +
+          '<div class="rename-head-title"><span class="rename-ico">✎</span>重命名项目</div>' +
+          '<button type="button" id="renameCloseBtn" class="rename-close" title="关闭（Esc）" aria-label="关闭">✕</button>' +
+        '</div>' +
+        '<div class="rename-body">' +
+          '<div class="rename-sub" id="renameProjSub"></div>' +
+          '<input id="renameProjInput" type="text" maxlength="60" autocomplete="off" spellcheck="false"' +
+            ' placeholder="输入新的项目显示名称（留空恢复默认）">' +
+        '</div>' +
+        '<div class="rename-ops">' +
+          '<button type="button" id="renameResetBtn" class="rename-btn rename-reset hidden" title="恢复为原始目录名">恢复默认名</button>' +
+          '<button type="button" id="renameCancelBtn" class="rename-btn">取消</button>' +
+          '<button type="button" id="renameSaveBtn" class="rename-btn rename-primary">保存</button>' +
+        '</div>' +
+      '</div>';
+    document.body.appendChild(wrap);
+    renameModalEl = wrap;
+    renameSubEl = wrap.querySelector('#renameProjSub');
+    renameInputEl = wrap.querySelector('#renameProjInput');
+    renameResetBtn = wrap.querySelector('#renameResetBtn');
+    renameSaveBtn = wrap.querySelector('#renameSaveBtn');
+
+    wrap.addEventListener('click', (e) => {
+      const hit = e.target && e.target.closest ? e.target.closest('[data-rename-close]') : null;
+      if (hit) closeRenameModal();
+    });
+    const closeBtn = wrap.querySelector('#renameCloseBtn');
+    if (closeBtn) closeBtn.addEventListener('click', closeRenameModal);
+    const cancelBtn = wrap.querySelector('#renameCancelBtn');
+    if (cancelBtn) cancelBtn.addEventListener('click', closeRenameModal);
+    if (renameSaveBtn) renameSaveBtn.addEventListener('click', () => submitRename());
+    if (renameResetBtn) renameResetBtn.addEventListener('click', () => submitRename(''));
+    wrap.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' || e.key === 'Esc') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeRenameModal();
+        return;
+      }
+      if (e.key === 'Enter' && e.target === renameInputEl) {
+        e.preventDefault();
+        e.stopPropagation();
+        submitRename();
+      }
+    });
+    return wrap;
+  }
+
+  /** 请求在途时锁住输入与按钮，避免重复提交。 */
+  function setRenameBusy(busy) {
+    renameBusy = !!busy;
+    if (renameInputEl) renameInputEl.disabled = !!busy;
+    if (renameSaveBtn) renameSaveBtn.disabled = !!busy;
+    if (renameResetBtn) renameResetBtn.disabled = !!busy;
+  }
+
+  function openRenameModal(projName) {
+    const currentName = String(projName == null ? '' : projName).trim();
+    if (!currentName || currentName === 'all') return;
+    ensureRenameModal();
+    const rawProject = rawProjectOf(currentName);
+    const hasRaw = !!rawProject && rawProject !== currentName;
+    renameCtx = { currentName, rawProject };
+    if (renameSubEl) {
+      renameSubEl.innerHTML = '当前名称：<b>' + app.esc(currentName) + '</b>' +
+        (hasRaw ? '<span class="rename-raw">原始目录名：' + app.esc(rawProject) + '</span>' : '');
+    }
+    if (renameInputEl) {
+      renameInputEl.value = currentName;
+      renameInputEl.disabled = false;
+    }
+    if (renameResetBtn) {
+      renameResetBtn.classList.toggle('hidden', !hasRaw);
+      renameResetBtn.disabled = false;
+      renameResetBtn.title = hasRaw ? '恢复为原始目录名「' + rawProject + '」' : '无原始目录名可恢复';
+    }
+    if (renameSaveBtn) renameSaveBtn.disabled = false;
+    if (renameModalEl) {
+      renameModalEl.classList.remove('hidden');
+      renameModalEl.setAttribute('aria-hidden', 'false');
+    }
+    requestAnimationFrame(() => {
+      if (!renameModalEl || renameModalEl.classList.contains('hidden') || !renameInputEl) return;
+      try { renameInputEl.focus({ preventScroll: true }); renameInputEl.select(); }
+      catch { try { renameInputEl.focus(); } catch { /* 忽略 */ } }
+    });
+  }
+
+  function closeRenameModal() {
+    if (!renameModalEl) return;
+    renameModalEl.classList.add('hidden');
+    renameModalEl.setAttribute('aria-hidden', 'true');
+    renameCtx = { currentName: '', rawProject: '' };
+  }
+
+  /**
+   * 提交重命名：nextName 为空 → 恢复默认目录名。
+   * 成功后同步当前筛选并立即重新拉取 runs（胶囊 / 列表 / 泳道 / 统计一起刷新）。
+   */
+  async function submitRename(overrideTo) {
+    if (renameBusy) return;
+    const currentName = renameCtx.currentName;
+    if (!currentName || currentName === 'all') return;
+    const nextName = String(overrideTo != null
+      ? overrideTo
+      : (renameInputEl ? renameInputEl.value : '')).trim();
+    setRenameBusy(true);
+    try {
+      const res = await app.apiFetch('/api/projects/rename', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: currentName, to: nextName }),
+      });
+      let j = null;
+      try { j = await res.json(); } catch { j = null; }
+      if (!res.ok) {
+        const msg = (j && (j.message || j.error)) || ('HTTP ' + res.status);
+        throw new Error(msg);
+      }
+      const resultName = (j && (j.project || j.name)) || nextName || renameCtx.rawProject || currentName;
+      const alias = j && typeof j.alias === 'boolean' ? j.alias : !!nextName;
+      const wasFiltered = app.state.projectFilter === currentName;
+      closeRenameModal();
+      if (wasFiltered) {
+        app.setProjectFilter(resultName || 'all');
+      }
+      await app.fetchRuns();
+      // 旧 runs 里还没有新名称时 renderProjectBar 会把筛选回退成 all，这里按新数据补回
+      if (wasFiltered && resultName && app.state.projectFilter !== resultName &&
+          (state.runs || []).some((r) => renameProjectOf(r) === resultName)) {
+        app.setProjectFilter(resultName);
+      }
+      app.toast(alias
+        ? '已重命名为「' + resultName + '」'
+        : '已恢复默认名称「' + resultName + '」');
+    } catch (e) {
+      const msg = e && e.message ? e.message : String(e);
+      app.toast('重命名失败：' + msg, true);
+    } finally {
+      setRenameBusy(false);
+    }
+  }
+
+  /** 给每枚项目胶囊补悬停 ✎ 与右键重命名；胶囊重绘后由钩子反复调用（幂等）。 */
+  function decorateProjectPills() {
+    const bar = document.getElementById('projectBar');
+    if (!bar) return;
+    bar.querySelectorAll('.proj-pill').forEach((pill) => {
+      pill.querySelectorAll('.proj-edit').forEach((old) => old.remove());
+    });
+    bar.querySelectorAll('.proj-pill[data-p]').forEach((pill) => {
+      const projName = pill.dataset.p || '';
+      if (!projName || projName === 'all' || pill.classList.contains('proj-more')) return;
+
+      const edit = document.createElement('span');
+      edit.className = 'proj-edit';
+      edit.setAttribute('role', 'button');
+      edit.setAttribute('tabindex', '0');
+      edit.title = '重命名该项目（也可右键点击）';
+      edit.setAttribute('aria-label', '重命名项目 ' + projName);
+      edit.textContent = '✎';
+      edit.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();                   // 绝不触发胶囊的项目筛选切换
+        openRenameModal(projName);
+      });
+      edit.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        e.stopPropagation();
+        openRenameModal(projName);
+      });
+      pill.appendChild(edit);
+
+      if (pill.dataset.renameCtx !== '1') {
+        pill.dataset.renameCtx = '1';
+        pill.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          openRenameModal(projName);
+        });
+      }
+    });
+  }
+
+  // ================================================================
   // 挂载钩子 + 启动时主动补一次（首屏可能已在 features.js 加载前渲染完）
   // ================================================================
   app.on('afterRenderRuns', paintRunBudgets);
@@ -823,12 +1067,15 @@
   });
   // afterRenderRight 兜住「只换选中项、未重绘列表」的场景
   app.on('afterRenderRight', refreshRerunBtn);
+  // 胶囊栏每次重建后补 ✎ / 右键（启动时 refreshAll 里也主动跑一次）
+  app.on('afterRenderProjectBar', decorateProjectPills);
 
   function refreshAll() {
     paintRunBudgets();
     paintCompare();
     refreshRerunBtn();
     paintMetaBudget();
+    decorateProjectPills();
   }
 
   refreshAll();

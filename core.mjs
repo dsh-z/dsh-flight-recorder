@@ -13,6 +13,8 @@ import { spawnSync } from 'node:child_process';
 
 /** 运行日志根目录：~/.dsh-runs */
 export const RUNS_DIR = path.join(os.homedir(), '.dsh-runs');
+/** 项目别名映射文件：rawProject -> 自定义项目名 */
+const ALIASES_FILE = path.join(RUNS_DIR, 'project-aliases.json');
 /** 无新事件超过该时长即判定 stalled（前端黄灯预警） */
 export const STALL_MS = 60 * 1000;
 /** pid 缺失的 running 任务：距 startTime 与最后事件均超该时长才自愈 */
@@ -58,6 +60,25 @@ function jsonlFileOf(runId) {
   return path.join(RUNS_DIR, runId + '.jsonl');
 }
 
+/** 读取项目别名映射：文件缺失/损坏返回 {}；仅保留非空字符串键值。 */
+export function loadProjectAliases() {
+  let data;
+  try { data = JSON.parse(readText(ALIASES_FILE)); } catch { return {}; }
+  const aliases = {};
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return aliases;
+  for (const [key, value] of Object.entries(data)) {
+    if (typeof key === 'string' && key && typeof value === 'string' && value) aliases[key] = value;
+  }
+  return aliases;
+}
+
+/** 写入项目别名映射（UTF-8、2 空格缩进；确保运行目录存在）。 */
+export function saveProjectAliases(map) {
+  const aliases = map && typeof map === 'object' && !Array.isArray(map) ? map : {};
+  fs.mkdirSync(RUNS_DIR, { recursive: true });
+  fs.writeFileSync(ALIASES_FILE, JSON.stringify(aliases, null, 2), { encoding: 'utf8' });
+}
+
 /** runId 合法性判定（独立服务端与 Sidecar 共用的唯一入口）。 */
 export function isValidRunId(id) {
   return typeof id === 'string' && ID_RE.test(id) && !id.includes('..');
@@ -71,6 +92,7 @@ export function dirSignature() {
       try { const s = fs.statSync(path.join(RUNS_DIR, f)); parts.push(f + ':' + s.size + ':' + s.mtimeMs); } catch { /* 缺失 */ }
     }
   }
+  try { const s = fs.statSync(ALIASES_FILE); parts.push('project-aliases.json:' + s.size + ':' + s.mtimeMs); } catch { /* 未配置 */ }
   return parts.join('|');
 }
 
@@ -429,6 +451,12 @@ function loadRuns() {
   for (let i = 0; i < runs.length; i++) {
     runs[i].projectName = projectEntries[i].projectName;
     runs[i].projectKey = projectEntries[i].projectKey;
+    runs[i].project = projectEntries[i].projectName;
+  }
+  const aliases = loadProjectAliases();
+  for (const r of runs) {
+    r.rawProject = r.project;
+    if (aliases[r.rawProject]) r.project = aliases[r.rawProject];
   }
   runs.sort((a, b) => String(b.startTime || '').localeCompare(String(a.startTime || '')) || String(b.runId).localeCompare(String(a.runId)));
   return runs;
@@ -694,4 +722,49 @@ export function cleanupRunsWithStatus(payload) {
  */
 export function cleanupRuns(payload) {
   return cleanupRunsWithStatus(payload).body;
+}
+
+/**
+ * 项目重命名（别名映射持久化）：payload = { from, to }。
+ * from 可以是当前显示名或已有别名；to 为空或等于原始项目名时删除别名（恢复默认名）。
+ * @returns {{status:number, body:object}}
+ */
+export function renameProjectWithStatus(payload) {
+  const from = String(payload?.from || '').trim();
+  const to = String(payload?.to ?? '').trim();
+  if (!from || from === 'all') {
+    return { status: 400, body: { ok: false, error: '无效的原项目名' } };
+  }
+  if (to.length > 60) {
+    return { status: 400, body: { ok: false, error: '项目名称过长（最多 60 字）' } };
+  }
+  if (to === 'all') {
+    return { status: 400, body: { ok: false, error: '无效的项目名称' } };
+  }
+
+  const aliases = loadProjectAliases();
+  let rawProject = '';
+  for (const [key, value] of Object.entries(aliases)) {
+    if (value === from) { rawProject = key; break; }
+  }
+  if (!rawProject) {
+    const hit = listRuns().find((r) => r.project === from);
+    rawProject = hit ? (hit.rawProject || from) : from;
+  }
+
+  if (!to || to === rawProject) delete aliases[rawProject];
+  else aliases[rawProject] = to;
+  saveProjectAliases(aliases);
+  invalidateRuns();
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      rawProject,
+      project: aliases[rawProject] || rawProject,
+      alias: aliases[rawProject] || '',
+      aliases,
+    },
+  };
 }

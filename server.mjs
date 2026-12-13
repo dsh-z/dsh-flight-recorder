@@ -21,6 +21,7 @@ import {
   loadEvents,
   killRun,
   cleanupRunsWithStatus,
+  renameProjectWithStatus,
   isValidRunId,
   invalidateRuns,
   takeRunsChanges,
@@ -113,6 +114,22 @@ async function handleCleanup(req, res) {
   }
 
   const result = cleanupRunsWithStatus(payload === undefined ? {} : payload);
+  if (result.status === 200) notifyRunsChanged();
+  sendJson(res, result.status, result.body);
+}
+
+/** POST /api/projects/rename：项目别名持久化（to 为空恢复默认名）。 */
+async function handleProjectRename(req, res) {
+  let payload;
+  try {
+    payload = await readJsonBody(req);
+  } catch (err) {
+    const code = Number(err && err.statusCode) || 400;
+    sendJson(res, code, { ok: false, error: String(err && err.message || err) });
+    return;
+  }
+
+  const result = renameProjectWithStatus(payload || {});
   if (result.status === 200) notifyRunsChanged();
   sendJson(res, result.status, result.body);
 }
@@ -212,6 +229,15 @@ const server = http.createServer((req, res) => {
       handleCleanup(req, res).catch((err) => {
         console.error('[cleanup]', err && err.message || err);
         if (!res.headersSent) sendJson(res, 500, { ok: false, error: '清理失败' }); else res.end();
+      });
+      return;
+    }
+    // ---- 项目重命名：POST /api/projects/rename ----
+    if (urlPath === '/api/projects/rename') {
+      if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method not allowed' }); return; }
+      handleProjectRename(req, res).catch((err) => {
+        console.error('[rename]', err && err.message || err);
+        if (!res.headersSent) sendJson(res, 500, { ok: false, error: '重命名失败' }); else res.end();
       });
       return;
     }

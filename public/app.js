@@ -48,7 +48,7 @@
   };
 
   // ---------- 扩展钩子：供 features.js 等增量脚本挂载，异常绝不影响主流程 ----------
-  const HOOKS = { afterRenderRuns: [], afterRenderMeta: [], afterRenderRight: [] };
+  const HOOKS = { afterRenderRuns: [], afterRenderMeta: [], afterRenderRight: [], afterRenderProjectBar: [] };
   function emitHook(name) {
     const list = HOOKS[name];
     if (!list) return;
@@ -1657,6 +1657,7 @@
         '</button>';
     }
     projectBarEl.innerHTML = html;
+    emitHook('afterRenderProjectBar');
   }
 
   function saveProjectFilter() {
@@ -3040,6 +3041,8 @@
     renderRuns,
     renderMeta,
     renderRight,
+    fetchRuns,
+    setProjectFilter,
     on(name, fn) { if (HOOKS[name] && typeof fn === 'function') HOOKS[name].push(fn); },
   };
 
