@@ -155,8 +155,18 @@ function bindEvents() {
   $('notifyBtn').addEventListener('click', toggleNotify);
   $('themeBtn').addEventListener('click', toggleTheme);
   $('refreshBtn').addEventListener('click', async () => {
-    await fetchRuns();
-    await loadEvents();
+    // 启动尚未完成（含 boot 中途失败）时，交给原生兜底直接重载，避免点了没反应
+    if (window.__dshBooted !== true) { location.reload(); return; }
+    try {
+      await fetchRuns();
+      await loadEvents();
+    } catch (err) {
+      console.error('[dsh] 刷新失败：', err);
+      toast('刷新失败：' + (err && err.message ? err.message : String(err)), true);
+      if (typeof window.__dshShowBootError === 'function') {
+        window.__dshShowBootError('前端刷新失败：' + (err && err.message ? err.message : String(err)));
+      }
+    }
   });
   $('followLatest').addEventListener('change', () => { if ($('followLatest').checked) fetchRuns(); });
   $('killBtn').addEventListener('click', () => killRun(state.selectedId));
@@ -254,4 +264,19 @@ function boot() {
   requestAnimationFrame(syncAllGliders);
 }
 
-boot();
+// 启动编排：任何同步 / 异步异常都必须在页面留下可操作痕迹，
+// 而不是让「0/0/0 · 检测中 · 暂无任务记录」继续静态伪装。
+// 正常路径下 boot() 同步跑完，微任务里即置 __dshBooted = true，
+// index.html 的 3.5s 超时自检与按钮兜底监听随之全量空转。
+Promise.resolve()
+  .then(() => boot())
+  .then(() => {
+    window.__dshBooted = true;
+  })
+  .catch((err) => {
+    window.__dshBooted = false;
+    console.error('[dsh] 前端启动失败：', err);
+    if (typeof window.__dshShowBootError === 'function') {
+      window.__dshShowBootError('前端启动失败：' + (err && err.message ? err.message : String(err)));
+    }
+  });

@@ -157,6 +157,68 @@
 
 <div id="toast" class="toast"></div>
 
-<script type="module" src="/js/main.js"></script>
+<script>
+  /* 原生零依赖启动兜底：模块加载失败 / 依赖 404 / 启动超时或抛错时，
+     立即把「检测中」胶囊与全局空态改成可点击重载的异常提示，
+     避免页面永远静态伪装成 0/0/0 · 检测中 · 暂无任务记录。
+     全程 ES5 写法，不依赖任何外部脚本。 */
+  (function () {
+    window.__dshBooted = false;
+
+    window.__dshShowBootError = function (msg) {
+      if (window.__dshBooted === true) return;
+      try {
+        var pill = document.getElementById('healthPill');
+        if (pill) {
+          pill.classList.remove('is-loading', 'is-ok', 'is-warn');
+          pill.classList.add('is-err');
+          pill.title = '点击重载页面';
+          pill.setAttribute('aria-label', '前端加载异常，点击重载页面');
+          pill.onclick = function () { location.reload(); };
+          var text = pill.querySelector('.hp-text');
+          if (text) text.textContent = '加载异常 · 点此重载';
+        }
+        var hint = document.getElementById('emptyHealthHint');
+        if (hint) {
+          hint.classList.remove('hidden');
+          hint.textContent = msg || '前端模块加载失败，请按 Ctrl+Shift+R 或点击右上 ↻ 重载页面';
+        }
+      } catch (e) { /* 兜底提示自身绝不抛出，避免掩盖真实错误 */ }
+    };
+
+    /* 胶囊兜底：模块彻底失败时点胶囊也能重载；boot 成功后本监听完全空转 */
+    var pillEl = document.getElementById('healthPill');
+    if (pillEl) {
+      pillEl.addEventListener('click', function (e) {
+        if (window.__dshBooted !== true) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          location.reload();
+        }
+      }, true);
+    }
+
+    /* 右上 ↻ 兜底：在 main.js 绑定之前抢占 capture 阶段；
+       boot 成功后 __dshBooted === true，直接放行，正常事件流零影响。 */
+    var refreshEl = document.getElementById('refreshBtn');
+    if (refreshEl) {
+      refreshEl.addEventListener('click', function (e) {
+        if (!window.__dshBooted) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          location.reload();
+        }
+      }, true);
+    }
+
+    /* 3.5s 超时自检：模块被网络 / 缓存 / 网关拦截时立刻暴露异常 */
+    setTimeout(function () {
+      if (!window.__dshBooted) {
+        window.__dshShowBootError('前端模块未就绪或加载被中断，请点击右上 ↻ 重载页面');
+      }
+    }, 3500);
+  })();
+</script>
+<script type="module" src="/js/main.js" onerror="window.__dshShowBootError && window.__dshShowBootError('入口脚本 /js/main.js 加载失败，请点击右上 ↻ 重载页面')"></script>
 </body>
 </html>
