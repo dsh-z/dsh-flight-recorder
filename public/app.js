@@ -1958,7 +1958,12 @@
       ? ((r.title && String(r.title).trim()) || r.model || r.provider || r.runId || '')
       : '';
     if (!r) {
-      if (metaEl) { metaEl.innerHTML = ''; metaEl.classList.add('is-empty'); }
+      // 空态只做「软清空」：保留 #metaTitle / #rerunCopyBtn / #killBtn / #metaMetrics 等静态子节点，
+      // 仅隐藏整块并抹掉可变文本，避免下一次选中任务时节点已不存在导致按钮 / 指标永久消失。
+      if (metaEl) metaEl.classList.add('is-empty');
+      const titleEl = $('metaTitle'); if (titleEl) titleEl.textContent = '';
+      const metricsEl = $('metaMetrics'); if (metricsEl) metricsEl.innerHTML = '';
+      const killBtn = $('killBtn'); if (killBtn) killBtn.classList.add('hidden');
       syncMetaDrawer();
       return;
     }
