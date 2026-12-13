@@ -1,0 +1,266 @@
+// server.mjs — DSH 飞行记录仪独立服务端（零第三方依赖，仅用 Node 内置模块）
+// 数据与任务控制层已抽离到 ./core.mjs（与 Antigravity Sidecar 共用同一份实现）。
+//
+// GET /                       前端页面
+// GET /preload.js             独立模式占位（// standalone mode），让页面在浏览器中静默
+// GET /api/runs               { runs: [...], signature }（按 startTime 倒序，含 eventCount / usageSummary / lastEventTime / stalled / errorReason）
+// GET /api/run/events?id=     { meta, events: [{ lineNo, raw, data? }] }（新式，query 传 id）
+// GET /api/runs/:id/events    同上（旧式，路径传 id）
+// GET /api/stream             SSE：event: snapshot / event: update
+// POST /api/run/kill          JSON body { id } 或 query ?id=（新式）
+// POST /api/runs/:id/kill     同上（旧式，路径传 id）；强杀运行中任务（Windows：taskkill /PID <pid> /T /F）
+// POST /api/runs/cleanup      清理历史日志：{ mode: "completed" } 或 { mode: "keep_latest", keep?: 20 }
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  RUNS_DIR,
+  dirSignature,
+  listRuns,
+  loadEvents,
+  killRun,
+  cleanupRunsWithStatus,
+  isValidRunId,
+  invalidateRuns,
+  takeRunsChanges,
+} from './core.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const POLL_MS = 500;
+
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+
+/** 独立模式的 preload 占位：页面里的 /preload.js 在浏览器下拿到这一行空实现。 */
+const PRELOAD_STANDALONE = '// standalone mode\n';
+
+function resolvePort(argv) {
+  const i = argv.indexOf('--port');
+  if (i !== -1 && argv[i + 1]) return Number(argv[i + 1]);
+  if (argv.find((a) => a.startsWith('--port='))) return Number(argv.find((a) => a.startsWith('--port=')).split('=')[1]);
+  if (process.env.PORT) return Number(process.env.PORT);
+  return 4399;
+}
+const port = resolvePort(process.argv.slice(2));
+if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+  console.error('端口无效');
+  process.exit(2);
+}
+
+function sendJson(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(body);
+}
+
+const MAX_CLEANUP_BODY = 64 * 1024;
+
+/** 读取 POST JSON 请求体；空 body 返回 undefined。 */
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    const fail = (statusCode, message) => {
+      if (done) return;
+      done = true;
+      reject(Object.assign(new Error(message), { statusCode }));
+    };
+    req.on('data', (chunk) => {
+      if (done) return;
+      size += chunk.length;
+      if (size > MAX_CLEANUP_BODY) { fail(413, '请求体过大'); return; }
+      chunks.push(chunk);
+    });
+    req.on('error', (err) => { if (!done) { done = true; reject(err); } });
+    req.on('aborted', () => fail(400, '请求被中断'));
+    req.on('end', () => {
+      if (done) return;
+      done = true;
+      const text = Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '').trim();
+      if (!text) { resolve(undefined); return; }
+      try {
+        resolve(JSON.parse(text));
+      } catch {
+        reject(Object.assign(new Error('请求体不是合法 JSON'), { statusCode: 400 }));
+      }
+    });
+  });
+}
+
+/** 目录已变：重置指纹缓存，并向所有 SSE 客户端广播一次 update。 */
+function notifyRunsChanged() {
+  invalidateRuns();
+  if (clients.size === 0) return;
+  let runs, changed;
+  try { ({ runs, changed } = takeRunsChanges()); } catch (err) { console.error('[cleanup] 刷新列表失败', err.message); return; }
+  const payload = `event: update\ndata: ${JSON.stringify({ runs, changedRunIds: changed, ts: Date.now() })}\n\n`;
+  for (const c of clients) {
+    try { c.res.write(payload); } catch { clients.delete(c); }
+  }
+}
+
+/** POST /api/runs/cleanup：删除历史任务文件，绝不触碰 status=running 的任务。 */
+async function handleCleanup(req, res) {
+  let payload;
+  try {
+    payload = await readJsonBody(req);
+  } catch (err) {
+    const code = Number(err && err.statusCode) || 400;
+    sendJson(res, code, { ok: false, error: String(err && err.message || err) });
+    return;
+  }
+
+  const result = cleanupRunsWithStatus(payload === undefined ? {} : payload);
+  if (result.status === 200) notifyRunsChanged();
+  sendJson(res, result.status, result.body);
+}
+
+/** 强杀入口（新旧路由共用）：核心层返回 { status, body }，原样映射成 HTTP 响应。 */
+function handleKill(res, id) {
+  const result = killRun(id);
+  sendJson(res, result.status, result.body);
+}
+
+/** 读取 POST body 中的 id：支持 JSON body { id } 与 query ?id= 两种传参。 */
+async function resolveKillId(req, query) {
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (err) {
+    const e = Object.assign(new Error(String(err && err.message || err)), { statusCode: Number(err && err.statusCode) || 400 });
+    throw e;
+  }
+  const fromBody = body && typeof body === 'object' && !Array.isArray(body) ? body.id : undefined;
+  const raw = fromBody !== undefined && fromBody !== null && String(fromBody).trim()
+    ? String(fromBody).trim()
+    : String(query.get('id') || '').trim();
+  let id = raw;
+  try { id = decodeURIComponent(raw); } catch { /* 原样使用 */ }
+  return id;
+}
+
+function serveStatic(req, res, urlPath) {
+  const rel = urlPath === '/' ? 'index.html' : decodeURIComponent(urlPath.replace(/^\/+/, ''));
+  const file = path.normalize(path.join(PUBLIC_DIR, rel));
+  if (!file.startsWith(PUBLIC_DIR) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('404 Not Found');
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+  fs.createReadStream(file).pipe(res);
+}
+
+const clients = new Set();
+
+function handleStream(req, res) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write('retry: 3000\n\n');
+  res.write(`event: snapshot\ndata: ${JSON.stringify({ runs: listRuns(), ts: Date.now() })}\n\n`);
+  const client = { res };
+  clients.add(client);
+  const heartbeat = setInterval(() => res.write(': ping\n\n'), 15000);
+  const cleanup = () => { clearInterval(heartbeat); clients.delete(client); };
+  req.on('close', cleanup);
+  req.on('error', cleanup);
+  res.on('error', cleanup);
+}
+
+setInterval(() => {
+  if (clients.size === 0) return;
+  let runs, changed;
+  try { ({ runs, changed } = takeRunsChanges()); } catch (err) { console.error('[poll]', err.message); return; }
+  if (!changed || changed.length === 0) return;
+  const payload = `event: update\ndata: ${JSON.stringify({ runs, changedRunIds: changed, ts: Date.now() })}\n\n`;
+  for (const c of clients) {
+    try { c.res.write(payload); } catch { clients.delete(c); }
+  }
+}, POLL_MS).unref();
+
+const server = http.createServer((req, res) => {
+  const rawUrl = req.url || '/';
+  const urlPath = rawUrl.split('?')[0];
+  const query = new URLSearchParams(rawUrl.includes('?') ? rawUrl.slice(rawUrl.indexOf('?') + 1) : '');
+  try {
+    // ---- 强杀：新式 /api/run/kill（JSON body 或 query），旧式 /api/runs/:id/kill ----
+    const killMatch = urlPath.match(/^\/api\/runs\/([^/]+)\/kill$/);
+    if (killMatch) {
+      if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method not allowed' }); return; }
+      let id;
+      try { id = decodeURIComponent(killMatch[1]); } catch { sendJson(res, 400, { ok: false, error: 'invalid run id' }); return; }
+      handleKill(res, id);
+      return;
+    }
+    if (urlPath === '/api/run/kill') {
+      if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method not allowed' }); return; }
+      resolveKillId(req, query).then(
+        (id) => handleKill(res, id),
+        (err) => sendJson(res, Number(err && err.statusCode) || 400, { ok: false, error: String(err && err.message || err) }),
+      );
+      return;
+    }
+    // ---- 清理：POST /api/runs/cleanup（新旧共用同一入口） ----
+    if (urlPath === '/api/runs/cleanup') {
+      if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method not allowed' }); return; }
+      handleCleanup(req, res).catch((err) => {
+        console.error('[cleanup]', err && err.message || err);
+        if (!res.headersSent) sendJson(res, 500, { ok: false, error: '清理失败' }); else res.end();
+      });
+      return;
+    }
+    if (req.method !== 'GET') { sendJson(res, 405, { error: 'method not allowed' }); return; }
+    if (urlPath === '/' || urlPath === '/index.html') { serveStatic(req, res, '/index.html'); return; }
+    if (urlPath === '/preload.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+      res.end(PRELOAD_STANDALONE);
+      return;
+    }
+    if (urlPath === '/api/runs') { sendJson(res, 200, { runs: listRuns(), signature: dirSignature() }); return; }
+    if (urlPath === '/api/stream') { handleStream(req, res); return; }
+    // ---- 事件：新式 /api/run/events?id=，旧式 /api/runs/:id/events ----
+    if (urlPath === '/api/run/events') {
+      const raw = String(query.get('id') || '').trim();
+      let id = raw;
+      try { id = decodeURIComponent(raw); } catch { /* 原样使用 */ }
+      if (!isValidRunId(id)) { sendJson(res, 400, { error: 'invalid run id' }); return; }
+      const result = loadEvents(id);
+      if (!result) { sendJson(res, 404, { error: 'run not found' }); return; }
+      sendJson(res, 200, result);
+      return;
+    }
+    const m = urlPath.match(/^\/api\/runs\/([^/]+)\/events$/);
+    if (m) {
+      let id;
+      try { id = decodeURIComponent(m[1]); } catch { sendJson(res, 400, { error: 'invalid run id' }); return; }
+      if (!isValidRunId(id)) { sendJson(res, 400, { error: 'invalid run id' }); return; }
+      const result = loadEvents(id);
+      if (!result) { sendJson(res, 404, { error: 'run not found' }); return; }
+      sendJson(res, 200, result);
+      return;
+    }
+    if (urlPath.startsWith('/api/')) { sendJson(res, 404, { error: 'not found' }); return; }
+    serveStatic(req, res, urlPath);
+  } catch (err) {
+    console.error('[req]', urlPath, err.message);
+    if (!res.headersSent) sendJson(res, 500, { error: String(err && err.message || err) }); else res.end();
+  }
+});
+
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') console.error(`端口 ${port} 已被占用（可能服务已在运行）。`);
+  else console.error('服务错误：', err.message);
+  process.exit(1);
+});
+
+server.listen(port, '127.0.0.1', () => {
+  console.log(`DSH 飞行记录仪服务已启动：http://127.0.0.1:${port}`);
+  console.log(`日志目录：${RUNS_DIR}`);
+  if (!fs.existsSync(path.join(PUBLIC_DIR, 'index.html'))) console.warn('提示：public/index.html 不存在，前端尚未就绪。');
+});
