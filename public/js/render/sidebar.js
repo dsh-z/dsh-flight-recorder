@@ -61,15 +61,25 @@ export function renderProjectBar() {
       (state.projExpanded ? '收起' : '+' + (ordered.length - PROJ_COLLAPSED_COUNT) + ' 更多') +
       '</button>';
   }
-  // 能拿到会话 ID 时才出现「绑定 / 换绑对话」动作胶囊（排在「+N 更多」之后）
-  if (state.conversationId) {
-    const tip = bound
-      ? '当前对话已绑定到「' + bound + '」，点击换绑或解绑'
-      : '将当前对话派发的任务自动归类到指定看板';
-    html += '<button type="button" class="proj-pill proj-bind-btn ' + (bound ? 'is-bound-conv' : 'is-unbound') + '"' +
+  // 「绑定 / 换绑对话」动作胶囊（排在「+N 更多」之后）：
+  // 宿主注入了会话 ID、或存在任何近期任务会话 / 已保存绑定时都显示，
+  // 保证 Antigravity 全局右侧边栏与独立浏览器 4399 下用户随时能找到入口。
+  const hasAnyConv = !!state.conversationId ||
+    (state.runs || []).some((r) => r && r.conversationId) ||
+    Object.keys(state.conversationBindings || {}).length > 0;
+  if (hasAnyConv) {
+    const isHostConv = !!state.conversationId;
+    const tip = isHostConv
+      ? (bound
+          ? '当前对话已绑定到「' + bound + '」，点击换绑或解绑'
+          : '将当前对话派发的任务自动归类到指定看板')
+      : '从最近任务选择对话或输入会话 ID 进行看板绑定';
+    const pillCls = isHostConv && bound ? 'is-bound-conv' : 'is-unbound';
+    const pillTxt = isHostConv && bound ? '换绑' : '+ 绑定对话';
+    html += '<button type="button" class="proj-pill proj-bind-btn ' + pillCls + '"' +
         ' data-bind-conv="1" title="' + esc(tip) + '" aria-label="' + esc(tip) + '">' +
       '<span class="pb-ico" aria-hidden="true">' + PROJ_PIN_SVG + '</span>' +
-      '<span class="pb-txt">' + (bound ? '换绑' : '+ 绑定对话') + '</span>' +
+      '<span class="pb-txt">' + pillTxt + '</span>' +
     '</button>';
   }
   projectBarEl.innerHTML = html;

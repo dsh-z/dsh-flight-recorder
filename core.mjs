@@ -5,7 +5,8 @@
 // 导出：RUNS_DIR / ID_RE / dirSignature() / listRuns() / loadEvents(runId) /
 //       killRun(runId) / cleanupRuns(payload) / isValidRunId(id) / resolveProjectInfo(meta)
 //       CONV_PROJECTS_FILE / loadConversationProjects() / saveConversationProjects(map) /
-//       getConversationBinding(conversationId) / bindConversationProjectWithStatus(payload)
+//       getConversationBinding(conversationId) / getRuntimeConversationConfig(conversationId) /
+//       bindConversationProjectWithStatus(payload)
 // 另导出给 HTTP 传输层复用的辅助面：getRuns()（指纹缓存）/ takeRunsChanges() /
 //       invalidateRuns() / cleanupRunsWithStatus(payload)
 //       deleteRunWithStatus(payload) / deleteProjectRunsWithStatus(payload)
@@ -237,6 +238,25 @@ export function getConversationBinding(conversationId) {
   if (!raw) return { rawProject: '', project: '' };
   const aliases = loadProjectAliases();
   return { rawProject: raw, project: aliases[raw] || raw };
+}
+
+/** 汇总运行时对话绑定配置：返回指定对话当前绑定及全部绑定表（含别名映射后的显示名）。 */
+export function getRuntimeConversationConfig(conversationId) {
+  const id = String(conversationId || '').trim();
+  const bindingsMap = loadConversationProjects();
+  const aliases = loadProjectAliases();
+  const raw = id ? String(bindingsMap[id] || '').trim() : '';
+  const boundProject = raw ? (aliases[raw] || raw) : '';
+  const bindings = {};
+  for (const [cid, rawProj] of Object.entries(bindingsMap)) {
+    bindings[cid] = aliases[rawProj] || rawProj;
+  }
+  return {
+    conversationId: id,
+    boundProject,
+    rawBoundProject: raw,
+    bindings,
+  };
 }
 
 /**

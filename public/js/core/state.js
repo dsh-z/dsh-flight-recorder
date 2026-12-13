@@ -41,6 +41,7 @@ export const state = {
   conversationId: '',        // 宿主当前对话 ID（/api/config），空串表示拿不到会话
   boundProject: '',          // 当前对话已绑定的看板名（未指定 -Project 的任务自动归入此处）
   rawBoundProject: '',       // 绑定看板对应的原始目录名（rename 复用）
+  conversationBindings: {},  // 全量会话绑定表：conversationId -> 看板显示名
   projExpanded: false,       // 项目胶囊栏：超过 4 个项目时是否展开全部
   collapsedProjects: new Set(), // 按项目分组时已折叠的项目名
   modelSortKey: 'runs',      // 模型统计排序键：runs | rate | err | dur | tokens | cache

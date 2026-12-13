@@ -1093,6 +1093,49 @@
   #bindConvUnbindBtn { margin-right: auto; }
   #bindConvModal.is-busy .rename-panel { opacity: 0.92; }
 
+  /* —— 全局模式：目标对话行（最近任务会话下拉 + 手动输入 ID） —— */
+  .bind-target-row {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    min-width: 0;
+  }
+  .bind-target-row .bind-target-lb {
+    flex-shrink: 0;
+    font-size: 11px; font-weight: 600; line-height: 1.5;
+    color: var(--dsh-muted);
+  }
+  .bind-select {
+    flex: 1 1 170px; min-width: 0;
+    padding: 7px 10px; border-radius: 10px;
+    font-size: 12px; line-height: 1.4;
+    color: var(--dsh-text); background: var(--dsh-surface-2);
+    border: 1px solid var(--dsh-border);
+    outline: none; cursor: pointer;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+  }
+  .bind-select:focus {
+    background: var(--dsh-card);
+    border-color: var(--dsh-blue);
+    box-shadow: 0 0 0 3px var(--dsh-blue-soft);
+  }
+  .bind-select:disabled { opacity: 0.6; cursor: not-allowed; }
+  .bind-select option { color: var(--dsh-text); background: var(--dsh-card); }
+  #bindConvCidInput {
+    flex: 1 1 100%; width: 100%; box-sizing: border-box;
+    padding: 8px 10px; border-radius: 10px;
+    font-size: 12px; line-height: 1.4;
+    color: var(--dsh-text); background: var(--dsh-surface-2);
+    border: 1px solid var(--dsh-border);
+    outline: none;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+  }
+  #bindConvCidInput::placeholder { color: var(--dsh-muted); opacity: 0.68; }
+  #bindConvCidInput:focus {
+    background: var(--dsh-card);
+    border-color: var(--dsh-blue);
+    box-shadow: 0 0 0 3px var(--dsh-blue-soft);
+  }
+  #bindConvCidInput:disabled { opacity: 0.6; cursor: not-allowed; }
+
   @media (max-width: 420px) {
     #bindConvModal { padding: 8px; }
     .bind-panel { width: calc(100vw - 24px); border-radius: 16px; }

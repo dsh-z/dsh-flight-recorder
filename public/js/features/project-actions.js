@@ -147,6 +147,48 @@ const shortConvId = (id) => {
   return s.length > 8 ? s.slice(0, 8) + '…' : s;
 };
 
+/**
+ * 近期可绑定对话：先按 state.runs 顺序去重收集（最多 20 条），
+ * 再把 state.conversationBindings 里尚未出现过的会话补到末尾。
+ * 全局模式（宿主没注入 conversationId）下靠它让用户从最近任务里挑会话。
+ */
+function collectBindableConversations() {
+  const bindings = state.conversationBindings || {};
+  const list = [];
+  const seen = new Set();
+  for (const r of state.runs || []) {
+    if (!r) continue;
+    const id = String(r.conversationId == null ? '' : r.conversationId).trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    list.push({ id, title: r.title || r.model || r.runId, bound: bindings[id] || '' });
+    if (list.length >= 20) break;
+  }
+  for (const cid of Object.keys(bindings)) {
+    const id = String(cid == null ? '' : cid).trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    list.push({ id, title: '已保存绑定', bound: bindings[cid] || '' });
+  }
+  return list;
+}
+
+/** 兜底目标会话：优先当前选中任务，其次最近一条可绑定对话。 */
+function resolveFallbackConvId() {
+  const sel = currentRun();
+  const selCid = sel && sel.conversationId ? String(sel.conversationId).trim() : '';
+  if (selCid) return selCid;
+  return collectBindableConversations()[0]?.id || '';
+}
+
+/** 指定会话已绑定的看板名：宿主当前会话走 state.boundProject，其余查全量绑定表。 */
+function getBoundForConv(cid) {
+  const id = String(cid == null ? '' : cid).trim();
+  if (!id) return '';
+  if (id === state.conversationId) return state.boundProject || '';
+  return String((state.conversationBindings || {})[id] || '').trim();
+}
+
 /** 提交绑定 / 解绑，返回 200 响应体；非 2xx 抛带后端 message 的 Error。 */
 async function postBindConversation(payload) {
   const res = await app.apiFetch('/api/projects/bind-conversation', {
@@ -160,55 +202,90 @@ async function postBindConversation(payload) {
   return j || {};
 }
 
-/** 200 响应 → 同步 state（unbound=true 时清空绑定），返回最终绑定的看板名。 */
-function applyBindResult(j, fallbackProject) {
+/**
+ * 200 响应 → 同步 state（unbound=true 时清空绑定），返回最终绑定的看板名。
+ * 双模安全阀：只有「宿主当前会话」（expectedCid 缺省或等于 state.conversationId）
+ * 才允许改写 state.boundProject / rawBoundProject；全局模式下给别的会话绑定
+ * 绝不把它的 ID 写死成 state.conversationId，也绝不污染当前对话的绑定态。
+ */
+function applyBindResult(j, fallbackProject, expectedCid) {
   const unbound = !!(j && j.unbound === true);
   const proj = unbound ? '' : String((j && j.project) || fallbackProject || '');
-  state.boundProject = proj;
-  state.rawBoundProject = proj ? String((j && j.rawProject) || '') : '';
-  const cid = j && typeof j.conversationId === 'string' ? j.conversationId.trim() : '';
-  if (cid) state.conversationId = cid;
+  const expect = String(expectedCid == null ? '' : expectedCid).trim();
+  const isHostConv = !!state.conversationId && (!expect || expect === state.conversationId);
+  if (isHostConv) {
+    state.boundProject = proj;
+    state.rawBoundProject = proj ? String((j && j.rawProject) || '') : '';
+  }
+  // 后端返回的全量绑定表（已按别名映射）先暂存，供全局模式读取任意会话的绑定态
+  if (j && j.bindings && typeof j.bindings === 'object' && !Array.isArray(j.bindings)) {
+    state.conversationBindings = j.bindings;
+  }
   return proj;
 }
 
-/** 绑定态变化后统一刷新：runs（连列表 / 泳道 / 统计）+ 胶囊栏。 */
+/** 绑定态变化后统一刷新：/api/config（拿后端别名映射后的 bindings）+ runs + 胶囊栏。 */
 async function refreshAfterBind() {
+  await app.fetchRuntimeConfig();
   await app.fetchRuns();
   app.renderProjectBar();
 }
 
-/** 重命名弹窗内的快捷绑定按钮：文案随「当前打开的项目是否已绑定」变化。 */
+/** 重命名弹窗快捷绑定按钮当前指向的会话（全局模式 = 最近任务会话）。 */
+let renameBindCid = '';
+
+/**
+ * 重命名弹窗内的快捷绑定按钮：文案随「当前打开的项目是否已绑定目标会话」变化。
+ * 目标会话 = 宿主当前会话，缺失时回退到最近任务会话（全局模式）。
+ */
 function syncRenameBindBtn() {
   if (!renameBindBtn) return;
-  if (!state.conversationId) {
+  const targetCid = state.conversationId || resolveFallbackConvId();
+  renameBindCid = targetCid;
+  if (!targetCid) {
     renameBindBtn.classList.add('hidden');
     return;
   }
   const name = renameCtx.currentName;
-  const bound = !!name && !!state.boundProject && state.boundProject === name;
+  const isHost = !!state.conversationId && targetCid === state.conversationId;
+  const boundHere = !!name && getBoundForConv(targetCid) === name;
   renameBindBtn.classList.remove('hidden');
-  renameBindBtn.classList.toggle('is-unbind', bound);
-  renameBindBtn.textContent = bound ? '取消当前对话绑定' : '绑定当前对话到此看板';
-  renameBindBtn.title = bound
-    ? '解除当前对话与「' + name + '」的绑定'
-    : '把当前对话派发的任务自动归入「' + name + '」';
+  renameBindBtn.classList.toggle('is-unbind', boundHere);
+  renameBindBtn.textContent = isHost
+    ? (boundHere ? '取消当前对话绑定' : '绑定当前对话到此看板')
+    : (boundHere
+        ? '解绑最近对话 (' + shortConvId(targetCid) + ')'
+        : '绑定最近对话 (' + shortConvId(targetCid) + ') 到此看板');
+  renameBindBtn.title = boundHere
+    ? '解除该对话与「' + name + '」的绑定'
+    : '把该对话派发的任务自动归入「' + name + '」';
   renameBindBtn.disabled = false;
 }
 
 async function onRenameBindClick() {
   const name = renameCtx.currentName;
   if (!name || name === 'all' || renameBusy) return;
-  if (!state.conversationId) { app.toast('当前没有可用的会话 ID，无法绑定对话', true); return; }
-  const unbind = !!state.boundProject && state.boundProject === name;
+  const targetCid = renameBindCid || state.conversationId || resolveFallbackConvId();
+  if (!targetCid) { app.toast('当前没有可用的会话 ID，无法绑定对话', true); return; }
+  const isHost = !!state.conversationId && targetCid === state.conversationId;
+  const unbind = getBoundForConv(targetCid) === name;
   setRenameBusy(true);
   try {
     const j = await postBindConversation(unbind
-      ? { unbind: true, conversationId: state.conversationId }
-      : { project: name, conversationId: state.conversationId });
-    const proj = applyBindResult(j, unbind ? '' : name);
+      ? { unbind: true, conversationId: targetCid }
+      : { project: name, conversationId: targetCid });
+    const proj = applyBindResult(j, unbind ? '' : name, targetCid);
     closeRenameModal();
     await refreshAfterBind();
-    app.toast(proj ? '已绑定当前对话 → 「' + proj + '」' : '已解除当前对话绑定');
+    if (proj) {
+      app.toast(isHost
+        ? '已绑定当前对话 → 「' + proj + '」'
+        : '已绑定对话 ' + shortConvId(targetCid) + ' → 「' + proj + '」');
+    } else {
+      app.toast(isHost
+        ? '已解除当前对话绑定'
+        : '已解除对话 ' + shortConvId(targetCid) + ' 的绑定');
+    }
   } catch (e) {
     app.toast('绑定失败：' + (e && e.message ? e.message : String(e)), true);
   } finally {
@@ -254,6 +331,7 @@ function closeRenameModal() {
   renameModalEl.classList.add('hidden');
   renameModalEl.setAttribute('aria-hidden', 'true');
   renameCtx = { currentName: '', rawProject: '' };
+  renameBindCid = '';
 }
 
 /**
@@ -567,10 +645,16 @@ function onDeleteProjectClick() {
 let bindModalEl = null;
 let bindSubEl = null;
 let bindQuickEl = null;
+let bindTargetRowEl = null;
+let bindSelectEl = null;
+let bindCidInputEl = null;
 let bindInputEl = null;
 let bindSaveBtn = null;
 let bindUnbindBtn = null;
 let bindBusy = false;
+/** 当前弹窗指向的会话 ID（全局模式下随下拉 / 手动输入实时变化）。 */
+let bindTargetCid = '';
+const BIND_CUSTOM = '__custom__';
 
 function ensureBindModal() {
   if (bindModalEl) return bindModalEl;
@@ -590,6 +674,12 @@ function ensureBindModal() {
       '</div>' +
       '<div class="rename-body">' +
         '<div class="rename-sub" id="bindConvSub"></div>' +
+        '<div class="bind-target-row hidden" id="bindConvTargetRow">' +
+          '<span class="bind-target-lb">目标对话：</span>' +
+          '<select id="bindConvSelect" class="bind-select" aria-label="选择要绑定的对话"></select>' +
+          '<input id="bindConvCidInput" type="text" maxlength="128" autocomplete="off" spellcheck="false" class="hidden"' +
+            ' placeholder="粘贴 Antigravity 对话 ID（如 a7364c0e-...）">' +
+        '</div>' +
         '<div class="bind-quick-list" id="bindConvQuick" role="group" aria-label="快速选择看板"></div>' +
         '<input id="bindConvInput" type="text" maxlength="60" autocomplete="off" spellcheck="false"' +
           ' placeholder="输入看板名（可新建），或从上方快速选择">' +
@@ -604,6 +694,9 @@ function ensureBindModal() {
   bindModalEl = wrap;
   bindSubEl = wrap.querySelector('#bindConvSub');
   bindQuickEl = wrap.querySelector('#bindConvQuick');
+  bindTargetRowEl = wrap.querySelector('#bindConvTargetRow');
+  bindSelectEl = wrap.querySelector('#bindConvSelect');
+  bindCidInputEl = wrap.querySelector('#bindConvCidInput');
   bindInputEl = wrap.querySelector('#bindConvInput');
   bindSaveBtn = wrap.querySelector('#bindConvSaveBtn');
   bindUnbindBtn = wrap.querySelector('#bindConvUnbindBtn');
@@ -624,6 +717,8 @@ function ensureBindModal() {
   if (bindSaveBtn) bindSaveBtn.addEventListener('click', () => submitBind(false));
   if (bindUnbindBtn) bindUnbindBtn.addEventListener('click', () => submitBind(true));
   if (bindInputEl) bindInputEl.addEventListener('input', renderBindQuick);
+  if (bindSelectEl) bindSelectEl.addEventListener('change', () => syncBindTargetUI({ force: true }));
+  if (bindCidInputEl) bindCidInputEl.addEventListener('input', () => syncBindTargetUI());
   wrap.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' || e.key === 'Esc') {
       e.preventDefault();
@@ -631,7 +726,7 @@ function ensureBindModal() {
       closeBindModal();
       return;
     }
-    if (e.key === 'Enter' && e.target === bindInputEl) {
+    if (e.key === 'Enter' && (e.target === bindInputEl || e.target === bindCidInputEl)) {
       e.preventDefault();
       e.stopPropagation();
       submitBind(false);
@@ -649,12 +744,70 @@ function setBindBusy(busy) {
     if (btn) btn.disabled = bindBusy;
   });
   if (bindInputEl) bindInputEl.disabled = bindBusy;
+  if (bindSelectEl) bindSelectEl.disabled = bindBusy;
+  if (bindCidInputEl) bindCidInputEl.disabled = bindBusy;
 }
 
-/** 快速选择区：当前绑定项置顶高亮，其余按任务数排序；输入框有值时以输入框为准。 */
+/** 全局模式：把最近任务会话（+ 已保存绑定）灌进目标对话下拉，末项固定为手动输入。 */
+function fillBindSelect(preferredCid) {
+  if (!bindSelectEl) return;
+  const list = collectBindableConversations();
+  const want = String(preferredCid == null ? '' : preferredCid).trim();
+  const opts = list.map((c) => {
+    const title = String(c.title == null ? '' : c.title).trim();
+    const label = shortConvId(c.id) + ' · ' + title + (c.bound ? ' [已绑: ' + c.bound + ']' : '');
+    return '<option value="' + app.esc(c.id) + '">' + app.esc(label) + '</option>';
+  });
+  opts.push('<option value="' + BIND_CUSTOM + '">＋ 手动输入对话 ID…</option>');
+  bindSelectEl.innerHTML = opts.join('');
+  const hasWant = !!want && list.some((c) => c.id === want);
+  bindSelectEl.value = hasWant ? want : BIND_CUSTOM;
+  if (!hasWant && bindCidInputEl) bindCidInputEl.value = '';
+}
+
+/**
+ * 同步目标会话 UI（副标题 / 看板输入回填 / 解绑按钮显隐 / 快速选择高亮）。
+ * 仅「切换目标会话」时把看板输入重填为该会话当前绑定，避免覆盖用户正在键入的看板名。
+ */
+function syncBindTargetUI(opts = {}) {
+  const hostCid = String(state.conversationId || '').trim();
+  const picked = bindSelectEl ? String(bindSelectEl.value || '') : '';
+  const isCustom = !hostCid && picked === BIND_CUSTOM;
+  if (bindCidInputEl) {
+    bindCidInputEl.classList.toggle('hidden', !isCustom);
+    bindCidInputEl.disabled = bindBusy;
+  }
+  const cid = hostCid || (isCustom
+    ? String(bindCidInputEl ? bindCidInputEl.value : '').trim()
+    : picked);
+  const switched = cid !== bindTargetCid;
+  bindTargetCid = cid;
+  if (bindInputEl && !bindBusy && (switched || opts.force)) {
+    bindInputEl.value = getBoundForConv(cid) || '';
+  }
+  const bound = getBoundForConv(cid);
+  if (bindSubEl) {
+    const head = hostCid
+      ? '会话 <b>' + app.esc(shortConvId(hostCid)) + '</b>'
+      : (cid
+          ? '目标对话 <b>' + app.esc(shortConvId(cid)) + '</b>' +
+            (isCustom
+              ? '<span class="rename-raw">手动输入</span>'
+              : '<span class="rename-raw">最近任务，可切换</span>')
+          : '目标对话 <b>未选择</b>');
+    const note = bound
+      ? '<span class="rename-raw">已绑定：' + app.esc(bound) + '</span>'
+      : '<span class="rename-raw">未绑定 · 未指定 -Project 的任务将自动归入所选看板</span>';
+    bindSubEl.innerHTML = head + note;
+  }
+  if (bindUnbindBtn) bindUnbindBtn.classList.toggle('hidden', !bound);
+  renderBindQuick();
+}
+
+/** 快速选择区：目标会话当前绑定的看板项置顶高亮，其余按任务数排序；输入框有值时以输入框为准。 */
 function renderBindQuick() {
   if (!bindQuickEl) return;
-  const bound = state.boundProject;
+  const bound = getBoundForConv(state.conversationId || bindTargetCid);
   const names = [];
   const seen = new Set();
   if (bound) { names.push(bound); seen.add(bound); }
@@ -677,28 +830,32 @@ function renderBindQuick() {
 }
 
 export function openBindConvModal() {
-  if (!state.conversationId) {
-    app.toast('当前没有可用的会话 ID，无法绑定对话', true);
-    return;
-  }
   ensureBindModal();
-  const bound = state.boundProject;
-  if (bindSubEl) {
-    bindSubEl.innerHTML = '会话 <b>' + app.esc(shortConvId(state.conversationId)) + '</b>' +
-      (bound
-        ? '<span class="rename-raw">已绑定：' + app.esc(bound) + '</span>'
-        : '<span class="rename-raw">未绑定 · 未指定 -Project 的任务将自动归入所选看板</span>');
+  const hostCid = String(state.conversationId || '').trim();
+  // 宿主已知会话 → 原单会话界面；否则进入「全局模式」：下拉选最近任务会话 / 手动输入 ID。
+  if (bindTargetRowEl) bindTargetRowEl.classList.toggle('hidden', !!hostCid);
+  if (!hostCid) {
+    fillBindSelect(resolveFallbackConvId());
+  } else {
+    if (bindSelectEl) bindSelectEl.innerHTML = '';
+    if (bindCidInputEl) { bindCidInputEl.value = ''; bindCidInputEl.classList.add('hidden'); }
   }
-  if (bindInputEl) { bindInputEl.value = bound || ''; bindInputEl.disabled = false; }
-  if (bindUnbindBtn) bindUnbindBtn.classList.toggle('hidden', !bound);
   if (bindSaveBtn) bindSaveBtn.disabled = false;
-  renderBindQuick();
+  bindTargetCid = '';
+  syncBindTargetUI({ force: true });
   bindModalEl.classList.remove('hidden');
   bindModalEl.setAttribute('aria-hidden', 'false');
   requestAnimationFrame(() => {
-    if (!bindModalEl || bindModalEl.classList.contains('hidden') || !bindInputEl) return;
-    try { bindInputEl.focus({ preventScroll: true }); bindInputEl.select(); }
-    catch { try { bindInputEl.focus(); } catch { /* 忽略 */ } }
+    if (!bindModalEl || bindModalEl.classList.contains('hidden')) return;
+    let target = bindInputEl;
+    if (!hostCid && bindTargetRowEl && !bindTargetRowEl.classList.contains('hidden')) {
+      target = (bindSelectEl && bindSelectEl.value === BIND_CUSTOM) ? bindCidInputEl : bindSelectEl;
+    }
+    if (!target) return;
+    try {
+      target.focus({ preventScroll: true });
+      if (target === bindInputEl || target === bindCidInputEl) target.select();
+    } catch { try { target.focus(); } catch { /* 忽略 */ } }
   });
 }
 
@@ -708,24 +865,36 @@ function closeBindModal() {
   bindModalEl.setAttribute('aria-hidden', 'true');
 }
 
-/** 保存绑定 / 解绑对话：成功后写回 state、刷新 runs 与胶囊栏并 toast。 */
+/** 保存绑定 / 解绑对话：成功后写回 state、刷新 config + runs + 胶囊栏并 toast。 */
 async function submitBind(unbind) {
   if (bindBusy) return;
-  const convId = state.conversationId;
-  if (!convId) { app.toast('当前没有可用的会话 ID，无法绑定对话', true); return; }
+  const hostCid = String(state.conversationId || '').trim();
+  const picked = bindSelectEl ? String(bindSelectEl.value || '') : '';
+  const targetCid = hostCid || (picked === BIND_CUSTOM
+    ? String(bindCidInputEl ? bindCidInputEl.value : '').trim()
+    : picked);
+  if (!targetCid) {
+    app.toast('请选择或输入要绑定的对话 ID', true);
+    if (!hostCid) {
+      const focusEl = picked === BIND_CUSTOM ? bindCidInputEl : bindSelectEl;
+      if (focusEl) { try { focusEl.focus({ preventScroll: true }); } catch { /* 忽略 */ } }
+    }
+    return;
+  }
   const next = String(bindInputEl ? bindInputEl.value : '').trim();
   if (!unbind && !next) {
     app.toast('请选择或输入要绑定的看板名称', true);
     if (bindInputEl) { try { bindInputEl.focus({ preventScroll: true }); } catch { /* 忽略 */ } }
     return;
   }
-  const prevBound = state.boundProject;
+  const isHost = !!hostCid && targetCid === hostCid;
+  const prevBound = getBoundForConv(targetCid);
   setBindBusy(true);
   try {
     const j = await postBindConversation(unbind
-      ? { unbind: true, conversationId: convId }
-      : { project: next, conversationId: convId });
-    const proj = applyBindResult(j, unbind ? '' : next);
+      ? { unbind: true, conversationId: targetCid }
+      : { project: next, conversationId: targetCid });
+    const proj = applyBindResult(j, unbind ? '' : next, targetCid);
     closeBindModal();
     await refreshAfterBind();
     // 解绑后原 0 任务占位看板消失且筛选正停在它上面 → 回退「全部」
@@ -733,7 +902,15 @@ async function submitBind(unbind) {
         !(state.runs || []).some((r) => renameProjectOf(r) === prevBound)) {
       app.setProjectFilter('all');
     }
-    app.toast(proj ? '已绑定当前对话 → 「' + proj + '」' : '已解除当前对话绑定');
+    if (proj) {
+      app.toast(isHost
+        ? '已绑定当前对话 → 「' + proj + '」'
+        : '已绑定对话 ' + shortConvId(targetCid) + ' → 「' + proj + '」');
+    } else {
+      app.toast(isHost
+        ? '已解除当前对话绑定'
+        : '已解除对话 ' + shortConvId(targetCid) + ' 的绑定');
+    }
   } catch (e) {
     app.toast('绑定失败：' + (e && e.message ? e.message : String(e)), true);
   } finally {

@@ -25,7 +25,7 @@ import {
   killRun,
   cleanupRunsWithStatus,
   renameProjectWithStatus,
-  getConversationBinding,
+  getRuntimeConversationConfig,
   bindConversationProjectWithStatus,
   deleteRunWithStatus,
   deleteProjectRunsWithStatus,
@@ -361,8 +361,11 @@ const server = http.createServer((req, res) => {
     }
     if (urlPath === '/api/runs') { sendJson(res, 200, { runs: listRuns(), signature: dirSignature() }); return; }
     if (urlPath === '/api/config') {
-      const conversationId = String(process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
-      const binding = conversationId ? getConversationBinding(conversationId) : { project: '', rawProject: '' };
+      // 优先级：请求查询参数 → 宿主环境变量；均缺失时为空串（前端可传 window.sidecar.conversationId）。
+      const queryCid = String(query.get('conversationId') || '').trim();
+      const conversationId = queryCid || String(process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+      // 绑定配置统一由 core 汇总：conversationId / boundProject / rawBoundProject / bindings。
+      const { boundProject, rawBoundProject, bindings } = getRuntimeConversationConfig(conversationId);
       sendJson(res, 200, {
         ok: true,
         mode: 'standalone',
@@ -371,8 +374,9 @@ const server = http.createServer((req, res) => {
         watchScript: fs.existsSync(WATCH_SCRIPT) ? WATCH_SCRIPT : '',
         runsHealth: getRunsReadHealth(),
         conversationId,
-        boundProject: binding.project,
-        rawBoundProject: binding.rawProject,
+        boundProject,
+        rawBoundProject,
+        bindings,
       });
       return;
     }

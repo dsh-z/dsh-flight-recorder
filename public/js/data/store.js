@@ -208,7 +208,8 @@ export async function fetchRuns() {
 }
 
 /**
- * 运行期配置：GET /api/config → 模式 / 当前对话 ID / 对话绑定看板。
+ * 运行期配置：GET /api/config → 模式 / 当前对话 ID / 对话绑定看板 / 全量绑定表。
+ * 请求时透传宿主 window.sidecar.conversationId（非空），让服务端按当前对话解析绑定。
  * 失败静默（旧后端无该字段时保持 state 默认值），成功后仅在绑定态变化时重绘胶囊栏，
  * 避免轮询静默同步导致的无意义重绘抖动。
  * @param {{ onlyWhenChanged?: boolean }} [opts] onlyWhenChanged=true 时仅字段变化才重绘
@@ -216,17 +217,24 @@ export async function fetchRuns() {
 export async function fetchRuntimeConfig(opts = {}) {
   try {
     lastConfigSyncAt = Date.now();
-    const res = await apiFetch('/api/config', { cache: 'no-store' });
+    // 宿主透出的前端会话 ID：Sidecar 下由预加载桥注入，空串 / 非字符串时不拼查询参数。
+    let hostCid = '';
+    try {
+      const sc = window.sidecar;
+      if (sc && typeof sc.conversationId === 'string') hostCid = sc.conversationId.trim();
+    } catch { hostCid = ''; }
+    const res = await apiFetch(hostCid ? '/api/config?conversationId=' + encodeURIComponent(hostCid) : '/api/config', { cache: 'no-store' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const j = await res.json().catch(() => null);
     if (!j || typeof j !== 'object') throw new Error('响应不是 JSON 对象');
     const str = (v) => (typeof v === 'string' ? v.trim() : '');
-    const before = [state.mode, state.conversationId, state.boundProject, state.rawBoundProject].join('\u0001');
+    const before = [state.mode, state.conversationId, state.boundProject, state.rawBoundProject, JSON.stringify(state.conversationBindings)].join('\u0001');
     state.mode = str(j.mode) || 'standalone';
-    state.conversationId = str(j.conversationId);
+    state.conversationId = str(j.conversationId) || hostCid;
     state.boundProject = str(j.boundProject);
     state.rawBoundProject = str(j.rawBoundProject);
-    const after = [state.mode, state.conversationId, state.boundProject, state.rawBoundProject].join('\u0001');
+    state.conversationBindings = (j.bindings && typeof j.bindings === 'object' && !Array.isArray(j.bindings)) ? j.bindings : {};
+    const after = [state.mode, state.conversationId, state.boundProject, state.rawBoundProject, JSON.stringify(state.conversationBindings)].join('\u0001');
     lastConfigSyncAt = Date.now();
     if (!opts.onlyWhenChanged || before !== after) renderProjectBar();
     return j;

@@ -852,6 +852,56 @@ test('Test 7：会话绑定、.dsh-project 锚点与 5 级归类闭环', async (
     const cfg1 = JSON.parse(config1.body);
     assert.equal(cfg1.boundProject, 'HttpBoundProj', '/api/config 必须反映最新绑定');
     assert.equal(cfg1.rawBoundProject, 'HttpBoundProj');
+    assert.ok(cfg1.bindings && typeof cfg1.bindings === 'object', '/api/config 必须下发全量 bindings 表');
+    assert.equal(cfg1.bindings['conv-http-1'], 'HttpBoundProj', 'bindings 必须包含当前会话的绑定');
+
+    // 全局模式（宿主未注入会话）：查询参数自带 conversationId，未绑也必须原样透出。
+    const q1 = await httpGet(`${base}/api/config?conversationId=conv-http-query`);
+    assert.equal(q1.status, 200);
+    const cfgQ1 = JSON.parse(q1.body);
+    assert.equal(cfgQ1.conversationId, 'conv-http-query', '查询参数会话 ID 必须优先于环境变量并原样透出');
+    assert.equal(cfgQ1.boundProject, '', '未绑定的临时会话不得被环境变量绑定污染');
+    assert.equal(cfgQ1.rawBoundProject, '');
+    assert.equal(Object.prototype.hasOwnProperty.call(cfgQ1.bindings || {}, 'conv-http-query'), false,
+      '未绑定的会话不得出现在 bindings 中');
+
+    // 显式绑定临时会话后，同样的 query 必须解析出对应 boundProject。
+    const bindQueryRes = await httpPostJson(`${base}/api/projects/bind-conversation`, {
+      conversationId: 'conv-http-query',
+      project: 'HttpQueryProj',
+    });
+    assert.equal(bindQueryRes.status, 200, `临时会话绑定必须返回 200，实际响应：${bindQueryRes.body}`);
+    const bindQueryJson = JSON.parse(bindQueryRes.body);
+    assert.equal(bindQueryJson.conversationId, 'conv-http-query');
+    assert.equal(bindQueryJson.project, 'HttpQueryProj');
+
+    const q2 = await httpGet(`${base}/api/config?conversationId=conv-http-query`);
+    assert.equal(q2.status, 200);
+    const cfgQ2 = JSON.parse(q2.body);
+    assert.equal(cfgQ2.conversationId, 'conv-http-query');
+    assert.equal(cfgQ2.boundProject, 'HttpQueryProj', '绑定后 query 会话必须返回对应看板');
+    assert.equal(cfgQ2.rawBoundProject, 'HttpQueryProj');
+    assert.equal(cfgQ2.bindings['conv-http-query'], 'HttpQueryProj');
+
+    // 解绑后：查询仍透出会话 ID，bindings 中对应键必须被移除。
+    const unbindQueryRes = await httpPostJson(`${base}/api/projects/bind-conversation`, {
+      conversationId: 'conv-http-query',
+      unbind: true,
+    });
+    assert.equal(unbindQueryRes.status, 200, `临时会话解绑必须返回 200，实际响应：${unbindQueryRes.body}`);
+    const unbindQueryJson = JSON.parse(unbindQueryRes.body);
+    assert.equal(unbindQueryJson.unbound, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(unbindQueryJson.bindings || {}, 'conv-http-query'), false,
+      '解绑响应不得残留该会话绑定');
+
+    const q3 = await httpGet(`${base}/api/config?conversationId=conv-http-query`);
+    assert.equal(q3.status, 200);
+    const cfgQ3 = JSON.parse(q3.body);
+    assert.equal(cfgQ3.conversationId, 'conv-http-query');
+    assert.equal(cfgQ3.boundProject, '', '解绑后 query 会话 boundProject 必须清空');
+    assert.equal(Object.prototype.hasOwnProperty.call(cfgQ3.bindings || {}, 'conv-http-query'), false,
+      '解绑后 bindings 中该会话键必须被移除');
+    assert.equal(cfgQ3.bindings['conv-http-1'], 'HttpBoundProj', '其他会话绑定不得被误删');
 
     const unbindRes = await httpPostJson(`${base}/api/projects/bind-conversation`, { unbind: true });
     assert.equal(unbindRes.status, 200, `解绑必须返回 200，实际响应：${unbindRes.body}`);
