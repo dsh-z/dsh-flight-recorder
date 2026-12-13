@@ -46,6 +46,15 @@
     seenEventKeys: new Set(),  // 当前任务已见过的事件稳定键
     prevStats: null,           // 上一次顶栏计数 { running, done, error }
   };
+
+  // ---------- 扩展钩子：供 features.js 等增量脚本挂载，异常绝不影响主流程 ----------
+  const HOOKS = { afterRenderRuns: [], afterRenderMeta: [], afterRenderRight: [] };
+  function emitHook(name) {
+    const list = HOOKS[name];
+    if (!list) return;
+    for (const fn of list) { try { fn(); } catch (e) { console.error('[dsh-hook]', name, e); } }
+  }
+
   const HEARTBEAT_KEY = 'dsh_show_heartbeat';
   const HEARTBEAT_PHASES = new Set(['turn_start', 'step_start', 'step_end', 'turn_end']);
 
@@ -1871,6 +1880,8 @@
         n++;
       });
     }
+
+    emitHook('afterRenderRuns');
   }
 
   function tickTimers() {
@@ -2028,6 +2039,8 @@
       ).join('');
     }
     syncMetaDrawer();
+
+    emitHook('afterRenderMeta');
   }
 
   /** 同步详情抽屉展开状态（按钮箭头 + aria + 面板 open）。 */
@@ -2416,6 +2429,8 @@
     if (state.view === 'models') { renderModelStats(); return; }
     renderMeta();
     if (state.view === 'swimlane') renderSwimlane(); else renderDetailBody();
+
+    emitHook('afterRenderRight');
   }
 
   function setTopView(v) {
@@ -3005,6 +3020,24 @@
     fetchRuns();
   }
   renderRight();
+
+  // ---------- 对外扩展入口：features.js 等增量脚本只通过此对象读状态 / 复用渲染 ----------
+  window.__dshApp = {
+    state,
+    apiFetch,
+    toast,
+    esc,
+    fmtDuration,
+    fmtTokens,
+    liveDuration,
+    modelShortName,
+    STATUS_LABEL,
+    renderRuns,
+    renderMeta,
+    renderRight,
+    on(name, fn) { if (HOOKS[name] && typeof fn === 'function') HOOKS[name].push(fn); },
+  };
+
   // 初始化末尾：注入 / 对齐三个滑动胶囊滑块（rAF 再补一次，等首帧布局稳定）
   syncAllGliders();
   requestAnimationFrame(syncAllGliders);
