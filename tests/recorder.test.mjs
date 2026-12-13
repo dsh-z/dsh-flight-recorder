@@ -104,7 +104,7 @@ async function getFreePort() {
 async function httpGet(url) {
   const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
   const body = await res.text();
-  return { status: res.status, contentType: String(res.headers.get('content-type') || ''), body };
+  return { status: res.status, contentType: String(res.headers.get('content-type') || ''), body, headers: res.headers };
 }
 
 async function httpPostJson(url, payload) {
@@ -512,6 +512,12 @@ test('Test 4：双端路由表一致性', () => {
     for (const field of ['conversationId', 'boundProject']) {
       assert.ok(sidecarSrc.includes(field), `sidecar.mjs 缺少 /api/config 字段 ${field}`);
     }
+    // 跨域沙盒宿主下 <script type="module"> 恒为 CORS 模式：静态资源必须自带 ACAO，
+    // 否则 Chromium 直接拦截，前端只会退化成「模块未就绪」。
+    assert.ok(
+      sidecarSrc.includes('Access-Control-Allow-Origin'),
+      'sidecar.mjs 静态资源必须下发 Access-Control-Allow-Origin（ESM 模块 CORS 拦截根因）',
+    );
   }
 });
 
@@ -623,6 +629,9 @@ test('Test 6：server.mjs 真实 HTTP 冒烟', async () => {
     assert.equal(js.status, 200);
     assert.match(js.contentType, /javascript/);
     assert.ok(js.body.includes('import'));
+    // 与 sidecar.mjs 双端对齐：ESM 入口必须带 ACAO，否则跨域沙盒下被 CORS 拦截。
+    assert.equal(js.headers.get('access-control-allow-origin'), '*', 'GET /js/main.js 必须下发 Access-Control-Allow-Origin: *');
+    assert.equal(js.headers.get('timing-allow-origin'), '*', 'GET /js/main.js 必须下发 Timing-Allow-Origin: *');
 
     const config = await httpGet(`${base}/api/config`);
     assert.equal(config.status, 200);

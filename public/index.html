@@ -164,9 +164,13 @@
      全程 ES5 写法，不依赖任何外部脚本。 */
   (function () {
     window.__dshBooted = false;
+    /* 首报即定格：具体错误（onerror / 全局 error / 启动抛错）一旦展示，
+       3.5s 泛化超时与后续重复异常都不允许覆盖真实文案。 */
+    var bootErrShown = false;
 
     window.__dshShowBootError = function (msg) {
-      if (window.__dshBooted === true) return;
+      if (window.__dshBooted === true || bootErrShown) return;
+      bootErrShown = true;
       try {
         var pill = document.getElementById('healthPill');
         if (pill) {
@@ -210,6 +214,15 @@
         }
       }, true);
     }
+
+    /* 未处理脚本异常 / 模块内部抛错直达页面：ev.message 只有真实运行时错误才有，
+       资源 404 或 CORS 拦截由 script 标签的 onerror 走另一条路径。
+       与 3.5s 超时竞争时先到先得，具体文案绝不被泛化超时覆盖。 */
+    window.addEventListener('error', function (ev) {
+      if (!window.__dshBooted && ev && ev.message) {
+        window.__dshShowBootError('前端加载报错：' + ev.message);
+      }
+    });
 
     /* 3.5s 超时自检：模块被网络 / 缓存 / 网关拦截时立刻暴露异常 */
     setTimeout(function () {

@@ -222,7 +222,12 @@ async function resolveKillId(req, query) {
 function serveStatic(req, res, urlPath) {
   const resolved = resolvePublicAsset(PUBLIC_DIR, urlPath);
   if (!resolved.ok) {
-    res.writeHead(resolved.status, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.writeHead(resolved.status, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Access-Control-Allow-Origin': '*',
+      'Timing-Allow-Origin': '*',
+    });
     res.end(resolved.error);
     return;
   }
@@ -230,13 +235,22 @@ function serveStatic(req, res, urlPath) {
   stream.on('error', (err) => {
     console.error('[static]', resolved.file, err.message);
     if (!res.headersSent) {
-      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.writeHead(500, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+        'Timing-Allow-Origin': '*',
+      });
       res.end('Internal Server Error');
     } else {
       res.destroy();
     }
   });
-  res.writeHead(200, { 'Content-Type': resolved.contentType, 'Cache-Control': 'no-cache' });
+  res.writeHead(200, {
+    'Content-Type': resolved.contentType,
+    'Cache-Control': 'no-cache',
+    'Access-Control-Allow-Origin': '*',
+    'Timing-Allow-Origin': '*',
+  });
   stream.pipe(res);
 }
 
