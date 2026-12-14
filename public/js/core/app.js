@@ -2,7 +2,7 @@
 // 把 state / hooks / 工具函数 / 渲染入口聚合为一个稳定对象，供 features 模块统一消费。
 // 该模块本身即单例：任何 `import { app }` 拿到的都是同一个实例，彻底替换原全局 app 单例。
 import { state, on, STATUS_LABEL, apiFetch } from './state.js';
-import { toast, esc, fmtDuration, fmtTokens, liveDuration } from './utils.js';
+import { toast, esc, fmtDuration, fmtTokens, liveDuration, elapsedMsOf, calcTokenRate, liveTokenRate, fmtTokenRate } from './utils.js';
 import { modelShortName } from '../data/events.js';
 import { renderRuns, renderProjectBar } from '../render/sidebar.js';
 import { renderMeta } from '../render/detail.js';
@@ -22,6 +22,10 @@ export const app = {
   fmtDuration,
   fmtTokens,
   liveDuration,
+  elapsedMsOf,
+  calcTokenRate,
+  liveTokenRate,
+  fmtTokenRate,
   // 数据派生
   modelShortName,
   // 渲染入口

@@ -45,6 +45,8 @@
     color: #C4123A; background: rgba(255, 55, 95, 0.11);
   }
   [data-theme="dark"] .budget-pill.is-meta { color: var(--dsh-rose); background: rgba(255, 100, 130, 0.16); }
+  /* 卡片第 3 行：预算胶囊自带右推边距，折行后仍贴着右侧空白收拢，不越过卡片右边界 */
+  .run-mini .budget-pill { margin-left: auto; }
 
   /* —— 左侧任务卡：超预算的轻柔琥珀描边（选中态仍保持蓝色语义） —— */
   .run.is-over-budget:not(.selected) {
@@ -932,12 +934,33 @@
   .hm-tag.is-bad { color: var(--dsh-red-ink); background: var(--dsh-red-soft); }
   .hm-models { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 7px; }
   .hm-model {
+    display: inline-flex; align-items: center; gap: 3px;
     max-width: 100%;
     padding: 1px 8px; border-radius: 980px;
     background: var(--dsh-chip-bg); border: 1px solid var(--dsh-border);
     color: var(--dsh-text); font-size: 10px; line-height: 1.6;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap;
   }
+  .hm-model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .hm-model.is-more { color: var(--dsh-muted); }
+  .hm-model-x {
+    flex-shrink: 0;
+    width: 14px; height: 14px; min-width: 14px; margin-right: -5px; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    border: 1px solid transparent; border-radius: 50%;
+    background: transparent;
+    color: var(--dsh-muted);
+    font-size: 9px; line-height: 1;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.12s ease;
+  }
+  .hm-model:hover .hm-model-x { color: var(--dsh-red-ink); }
+  .hm-model-x:hover {
+    color: #fff; background: var(--dsh-red);
+    border-color: var(--dsh-red); transform: none;
+  }
+  .hm-model-x:active { transform: scale(0.9); }
+  .hm-model-x:focus-visible { outline: 2px solid var(--dsh-blue); outline-offset: 1px; }
+  .hm-model-x:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
   .hm-blocks { display: flex; flex-direction: column; gap: 6px; }
   .hm-block {
     min-width: 0;
@@ -1140,4 +1163,135 @@
     #bindConvModal { padding: 8px; }
     .bind-panel { width: calc(100vw - 24px); border-radius: 16px; }
     .bind-quick-list { max-height: 92px; }
+  }
+
+  /* ============================================================
+     健康诊断 · 图一拦截记录管理 / 图二 Magpie 模型策略与开机自启
+     紧凑胶囊按钮 + 输入栏 + 状态开关，双主题统一走 --dsh-* 变量
+     ============================================================ */
+
+  /* —— 卡片标题栏右侧操作组（数量徽标 + 清空） —— */
+  .hm-head-ops {
+    margin-left: auto;
+    display: flex; align-items: center; gap: 4px;
+    flex-shrink: 0; min-width: 0;
+  }
+  .hm-head-ops .hm-count { margin-left: 0; }
+
+  /* —— 通用紧凑胶囊按钮 —— */
+  .hm-mini {
+    flex-shrink: 0;
+    padding: 0 7px;
+    border: 1px solid var(--dsh-border);
+    border-radius: 980px;
+    background: var(--dsh-chip-bg);
+    color: var(--dsh-muted);
+    font-size: 9.5px; font-weight: 600; line-height: 1.8;
+    white-space: nowrap;
+    transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.12s ease;
+  }
+  .hm-mini:hover {
+    color: var(--dsh-text); background: var(--dsh-hover);
+    border-color: var(--dsh-border-strong); transform: none;
+  }
+  .hm-mini:active { transform: scale(0.96); }
+  .hm-mini:focus-visible { outline: 2px solid var(--dsh-blue); outline-offset: 1px; }
+  .hm-mini.is-primary {
+    color: #fff; background: var(--dsh-blue); border-color: var(--dsh-blue);
+    box-shadow: 0 1px 6px var(--dsh-blue-soft);
+  }
+  .hm-mini.is-primary:hover {
+    color: #fff; background: var(--dsh-blue);
+    border-color: var(--dsh-blue); filter: brightness(1.08);
+  }
+  .hm-mini.is-danger {
+    color: var(--dsh-red-ink); background: var(--dsh-red-soft); border-color: transparent;
+  }
+  .hm-mini.is-danger:hover {
+    color: #fff; background: var(--dsh-red); border-color: var(--dsh-red);
+  }
+  .hm-mini:disabled {
+    opacity: 0.42; cursor: not-allowed; transform: none; box-shadow: none;
+  }
+
+  /* —— 状态开关（开机自启 / 仅允许面板模型）：点状指示 + 胶囊文案 —— */
+  .hm-toggle {
+    flex-shrink: 0;
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 0 7px;
+    border: 1px solid transparent;
+    border-radius: 980px;
+    background: var(--dsh-amber-soft);
+    color: var(--dsh-amber-ink);
+    font-size: 9.5px; font-weight: 600; line-height: 1.8;
+    white-space: nowrap;
+    transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+  }
+  .hm-toggle::before {
+    content: ''; flex-shrink: 0;
+    width: 5px; height: 5px; border-radius: 50%;
+    background: currentColor; opacity: 0.72;
+  }
+  .hm-toggle.is-on { color: var(--dsh-green-ink); background: var(--dsh-green-soft); }
+  .hm-toggle:hover { border-color: currentColor; transform: none; }
+  .hm-toggle:focus-visible { outline: 2px solid var(--dsh-blue); outline-offset: 1px; }
+  .hm-toggle:disabled { opacity: 0.42; cursor: not-allowed; border-color: transparent; }
+  .hm-card-head > .hm-toggle { margin-left: auto; }
+
+  /* —— 拦截记录逐条删除按钮（挂在 .hm-block-top 行尾） —— */
+  .hm-block-x {
+    flex-shrink: 0;
+    width: 15px; height: 15px; min-width: 15px; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    border: 1px solid transparent; border-radius: 50%;
+    background: transparent;
+    color: var(--dsh-muted);
+    font-size: 10px; line-height: 1;
+    opacity: 0.66;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease, transform 0.12s ease;
+  }
+  .hm-block:hover .hm-block-x { opacity: 1; }
+  .hm-block-x:hover {
+    color: #fff; background: var(--dsh-red);
+    border-color: var(--dsh-red); opacity: 1; transform: none;
+  }
+  .hm-block-x:active { transform: scale(0.9); }
+  .hm-block-x:focus-visible { outline: 2px solid var(--dsh-blue); outline-offset: 1px; opacity: 1; }
+  .hm-block-x:disabled { opacity: 0.35; cursor: not-allowed; transform: none; }
+
+  /* —— 模型输入栏：输入 + 添加 / 从网关同步 / 强制策略开关 —— */
+  .hm-model-ops {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+    margin-top: 7px; min-width: 0;
+  }
+  .hm-model-addbar {
+    display: flex; align-items: center; gap: 4px;
+    flex: 1 1 150px; min-width: 0;
+  }
+  .hm-model-input {
+    flex: 1 1 auto; min-width: 0;
+    padding: 2px 8px;
+    border: 1px solid var(--dsh-border);
+    border-radius: 8px;
+    background: var(--dsh-card);
+    color: var(--dsh-text);
+    font-size: 10.5px; line-height: 1.6;
+    outline: none;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+  }
+  .hm-model-input::placeholder { color: var(--dsh-muted); opacity: 0.7; }
+  .hm-model-input:focus {
+    background: var(--dsh-card);
+    border-color: var(--dsh-blue);
+    box-shadow: 0 0 0 2px var(--dsh-blue-soft);
+  }
+
+  /* —— 策略提示：未锁定 / 缺 magpie.exe / 文件异常 —— */
+  .hm-note.is-warn { color: var(--dsh-amber-ink); }
+  .hm-note.is-bad { color: var(--dsh-red-ink); }
+
+  @media (max-width: 620px) {
+    .hm-model-addbar { flex-basis: 100%; }
+    .hm-model-ops .hm-toggle { margin-left: 0; }
+    .hm-head-ops { gap: 3px; }
   }

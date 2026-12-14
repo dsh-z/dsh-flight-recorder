@@ -85,7 +85,11 @@ export function renderSwimlane() {
   const pct = (t) => Math.max(0, Math.min(100, ((t - minStart) / span) * 100));
 
   const maxConcurrency = maxConcurrencyOf(rows);
-  const avgDur = rows.reduce((n, x) => n + Math.max(0, x.end - x.start), 0) / rows.length;
+  const durSum = rows.reduce((n, x) => n + Math.max(0, x.end - x.start), 0);
+  const avgDur = durSum / rows.length;
+  const maxDur = rows.reduce((n, x) => Math.max(n, Math.max(0, x.end - x.start)), 0);
+  // 轨道平均占用率：总耗时 / 时间跨度，>1 说明有并行重叠。
+  const occupancy = span > 0 ? durSum / span : 0;
   const liveAny = rows.some((x) => x.live);
   const nowLine = liveAny
     ? '<i class="sw-now-line" style="left:' + pct(Date.now()).toFixed(3) + '%"></i>'
@@ -110,7 +114,10 @@ export function renderSwimlane() {
     const overlap = rows.reduce((n, y, j) =>
       (j !== i && y.start < end && start < y.end) ? n + 1 : n, 0);
     const durCls = width >= 14 ? 'in' : (left + width > 80 ? 'out-l' : 'out-r');
-    return '<div class="sw-row' + (r.runId === state.selectedId ? ' selected' : '') + '" data-id="' + esc(r.runId) + '">' +
+    // running 条右侧呼吸光点：只做装饰，不参与命中区域
+    const dot = live ? '<i class="sw-bar-dot" aria-hidden="true"></i>' : '';
+    return '<div class="sw-row' + (r.runId === state.selectedId ? ' selected' : '') +
+        '" style="--sw-i:' + i + '" data-id="' + esc(r.runId) + '">' +
       '<div class="sw-label">' +
         '<div class="sw-l1">' +
           '<span class="sw-sdot s-' + esc(r.status) + '"></span>' +
@@ -125,7 +132,7 @@ export function renderSwimlane() {
       '</div>' +
       '<div class="sw-track">' + nowLine +
         '<div class="sw-bar s-' + esc(r.status) + '" style="left:' + left.toFixed(3) + '%;width:' + width.toFixed(3) + '%" ' +
-          'title="' + esc(tip) + '">' +
+          'title="' + esc(tip) + '">' + dot +
           '<span class="sw-bar-dur ' + durCls + '">' + esc(dur) + '</span>' +
         '</div>' +
       '</div>' +
@@ -140,14 +147,18 @@ export function renderSwimlane() {
   '</span>';
 
   const kpi = '<div class="sw-summary-grid">' +
-    '<div class="sw-kpi sw-kpi--blue"><div class="sw-kpi-label"><i></i>展示任务</div>' +
-      '<div class="sw-kpi-value">' + rows.length + '<span>个</span></div></div>' +
-    '<div class="sw-kpi sw-kpi--green"><div class="sw-kpi-label"><i></i>时间跨度</div>' +
-      '<div class="sw-kpi-value">' + esc(fmtDuration(span)) + '</div></div>' +
-    '<div class="sw-kpi sw-kpi--amber"><div class="sw-kpi-label"><i></i>峰值并发</div>' +
-      '<div class="sw-kpi-value">' + (maxConcurrency > 1 ? '⚡ ' + maxConcurrency + '<span>路并发</span>' : maxConcurrency + '<span>路</span>') + '</div></div>' +
-    '<div class="sw-kpi sw-kpi--purple"><div class="sw-kpi-label"><i></i>平均耗时</div>' +
-      '<div class="sw-kpi-value">' + esc(fmtDuration(avgDur)) + '</div></div>' +
+    '<div class="sw-kpi sw-kpi--blue" style="--sw-i:0"><div class="sw-kpi-label"><i></i>展示任务</div>' +
+      '<div class="sw-kpi-value">' + rows.length + '<span>个</span></div>' +
+      '<div class="sw-kpi-sub">最近 ' + rows.length + ' 次运行</div></div>' +
+    '<div class="sw-kpi sw-kpi--green" style="--sw-i:1"><div class="sw-kpi-label"><i></i>时间跨度</div>' +
+      '<div class="sw-kpi-value">' + esc(fmtDuration(span)) + '</div>' +
+      '<div class="sw-kpi-sub">' + esc(fmtClock(minStart) + ' → ' + fmtClock(maxEnd)) + '</div></div>' +
+    '<div class="sw-kpi sw-kpi--amber" style="--sw-i:2"><div class="sw-kpi-label"><i></i>峰值并发</div>' +
+      '<div class="sw-kpi-value">' + (maxConcurrency > 1 ? '⚡ ' + maxConcurrency + '<span>路并发</span>' : maxConcurrency + '<span>路</span>') + '</div>' +
+      '<div class="sw-kpi-sub">平均 ' + (Math.round(occupancy * 10) / 10) + ' 路在跑</div></div>' +
+    '<div class="sw-kpi sw-kpi--purple" style="--sw-i:3"><div class="sw-kpi-label"><i></i>平均耗时</div>' +
+      '<div class="sw-kpi-value">' + esc(fmtDuration(avgDur)) + '</div>' +
+      '<div class="sw-kpi-sub">最长 ' + esc(fmtDuration(maxDur)) + '</div></div>' +
   '</div>';
 
   swimlaneEl.innerHTML = '<div class="sw-inner">' +
@@ -366,11 +377,11 @@ export function renderModelStats() {
       '<span class="ms-sort-ico">' + ico + '</span></th>';
   }).join('') + '</tr>';
 
-  const tbody = sorted.map((x) => {
+  const tbody = sorted.map((x, i) => {
     const parts = msSplitModel(x.model);
     const rate = x.runs ? Math.round((x.ok / x.runs) * 100) + '%' : '—';
     const cacheTxt = x.cacheN ? Math.round((x.cacheSum / x.cacheN) * 100) + '%' : '—';
-    return '<tr data-model="' + esc(x.model) + '" title="点击按该模型过滤左侧列表">' +
+    return '<tr data-model="' + esc(x.model) + '" style="--ms-i:' + i + '" title="点击按该模型过滤左侧列表">' +
       '<td class="ms-model-cell"><div class="ms-model-in">' +
         (parts.prov ? '<span class="ms-prov" title="' + esc(parts.prov) + '">' + esc(parts.prov) + '</span>' : '') +
         '<span class="ms-name" title="' + esc(x.model) + '">' + esc(parts.short) + '</span>' +
@@ -385,11 +396,12 @@ export function renderModelStats() {
     '</tr>';
   }).join('');
 
-  const cards = sorted.map((x) => {
+  const cards = sorted.map((x, i) => {
     const parts = msSplitModel(x.model);
     const rate = x.runs ? Math.round((x.ok / x.runs) * 100) + '%' : '—';
     const cacheTxt = x.cacheN ? Math.round((x.cacheSum / x.cacheN) * 100) + '%' : '—';
-    return '<div class="ms-card" data-model="' + esc(x.model) + '" title="点击按该模型过滤左侧列表">' +
+    return '<div class="ms-card" data-model="' + esc(x.model) + '" style="--ms-i:' + i +
+      '" title="点击按该模型过滤左侧列表">' +
       '<div class="ms-card-r1">' +
         (parts.prov ? '<span class="ms-prov">' + esc(parts.prov) + '</span>' : '') +
         '<span class="ms-card-name" title="' + esc(x.model) + '">' + esc(parts.short) + '</span>' +
@@ -410,7 +422,9 @@ export function renderModelStats() {
     '<div class="ms-head"><b>模型性能统计</b>' + scopeHintHtml() +
       '<span>' + rows.length + ' 个模型 · ' + totalRuns + ' 次运行 · 点击表头排序，点击表格行 / 卡片按该模型过滤左侧列表</span></div>' +
     kpi + share +
-    '<div class="ms-table-card"><table class="ms-table"><thead>' + thead + '</thead><tbody>' + tbody + '</tbody></table></div>' +
+    '<div class="ms-table-card"><div class="ms-table-scroll">' +
+      '<table class="ms-table"><thead>' + thead + '</thead><tbody>' + tbody + '</tbody></table>' +
+    '</div></div>' +
     '<div class="ms-cards">' + cards + '</div>';
 
   modelStatsEl.querySelectorAll('.ms-table th[data-sort]').forEach((th) => {

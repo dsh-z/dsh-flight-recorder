@@ -307,6 +307,12 @@
     white-space: nowrap; line-height: 1.5;
   }
   .badge.effort { color: var(--dsh-purple-ink); border-color: transparent; background: var(--dsh-purple-soft); }
+  /* 二线升级（靛青）/ 输出截断（琥珀警示）：与 .badge.effort 同款紧凑胶囊，深浅主题各自成对 */
+  .badge.escalated,
+  .badge.max-tokens { flex-shrink: 0; }
+  .badge.escalated { color: #4B48C8; border-color: transparent; background: rgba(94, 92, 230, 0.14); }
+  [data-theme="dark"] .badge.escalated { color: #C9C5FF; background: rgba(122, 118, 255, 0.22); }
+  .badge.max-tokens { color: var(--dsh-amber-ink); border-color: transparent; background: var(--dsh-amber-soft); }
   .badge.status-running { color: var(--dsh-blue-ink); border-color: transparent; background: var(--dsh-blue-soft); }
   .badge.status-done { color: var(--dsh-green-ink); border-color: transparent; background: var(--dsh-green-soft); }
   .badge.status-timeout_thinking, .badge.status-timeout_idle { color: var(--dsh-amber-ink); border-color: transparent; background: var(--dsh-amber-soft); }
@@ -314,15 +320,27 @@
   .badge.status-interrupted { color: var(--dsh-amber-ink); border-color: transparent; background: var(--dsh-amber-soft); }
   @keyframes stallBlink { 0%,100% { box-shadow: 0 0 0 0 rgba(255,159,10,0); } 50% { box-shadow: 0 0 0 4px rgba(255,159,10,.18); } }
   .run-model { font-size: 11px; color: var(--dsh-muted); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-  /* 第 3 行：迷你 Token / 缓存进度微条 + 右对齐事件数 */
-  .run-mini { display: flex; align-items: center; gap: 6px; margin-top: 5px; min-width: 0; }
+  /* 第 3 行：迷你 Token / 缓存进度微条 + 右对齐事件数；窄栏下折行，绝不溢出右边界 */
+  .run-mini {
+    display: flex; align-items: center; flex-wrap: wrap;
+    gap: 3px 6px; margin-top: 5px; min-width: 0;
+  }
   .run-mini .mini-tok { font-size: 10.5px; color: var(--dsh-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
   .run-mini .mini-tok b { color: var(--dsh-text); font-weight: 600; }
-  .mini-cache { position: relative; width: 34px; height: 3px; border-radius: 980px; background: var(--dsh-chip-bg); overflow: hidden; flex-shrink: 0; }
+  .mini-cache { position: relative; width: 28px; height: 3px; border-radius: 980px; background: var(--dsh-chip-bg); overflow: hidden; flex-shrink: 0; }
   .mini-cache i { position: absolute; left: 0; top: 0; bottom: 0; display: block; background: var(--dsh-green); border-radius: 980px; }
+  /* 第 3 行：Token 速率徽标（运行中 is-live 高亮，tickTimers 实时刷新；空速率直接隐藏） */
+  .run-mini .mini-rate {
+    font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap;
+    flex-shrink: 0; color: var(--dsh-blue-ink); padding: 0 5px; border-radius: 980px;
+    background: var(--dsh-chip-bg); line-height: 1.5;
+  }
+  .run-mini .mini-rate.is-live { background: var(--dsh-blue-soft); color: var(--dsh-blue-ink); }
+  .run-mini .mini-rate[hidden] { display: none !important; }
   .run-mini .mini-ev { margin-left: auto; font-size: 10.5px; color: var(--dsh-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-  /* 第 2 行：模型短名 + 思考强度 + 右对齐耗时 */
-  .run-row2 { display: flex; align-items: center; gap: 5px; margin-top: 4px; min-width: 0; }
+  /* 第 2 行：模型短名 + 思考强度 + 右对齐耗时；徽标挤不下时折行，模型名走省略号 */
+  .run-row2 { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 5px; margin-top: 4px; min-width: 0; }
+  .run-row2 .run-model { flex: 1 1 0; min-width: 0; }
   .run-row2 .run-dur { margin-left: auto; font-size: 10.5px; color: var(--dsh-muted); font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0; }
   button.kill { color: var(--dsh-red-ink); background: var(--dsh-red-soft); border-color: transparent; font-weight: 600; }
   button.kill:hover { background: var(--dsh-red-ink); border-color: var(--dsh-red-ink); color: var(--dsh-bg); }

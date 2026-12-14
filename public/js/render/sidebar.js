@@ -9,7 +9,7 @@
  * （setOnSelectRun），由装配层（data/store.js）在加载时注入；未注入时点击不报错。
  */
 import { state, dom, $, STATUS_LABEL, isErrorStatus, errorReasonOf, reasonToneClass, emitHook } from '../core/state.js';
-import { esc, liveDuration, fmtTokens, isStalled, pctValue, hasUsage } from '../core/utils.js';
+import { esc, liveDuration, fmtTokens, isStalled, pctValue, hasUsage, liveTokenRate, fmtTokenRate } from '../core/utils.js';
 import { matchRunQuery, modelShortName, runStatusClass } from '../data/events.js';
 import { getProjectScopedRuns, projectNameOf, projectColor, projectAggregates, projectPillHtml, PROJ_PIN_SVG } from '../data/projects.js';
 
@@ -87,6 +87,14 @@ export function renderProjectBar() {
 }
 
 // ---------- 渲染：左侧列表 ----------
+/** 速率徽标悬浮说明：输出速率 + 输出量（有总吞吐时追加），无有效速率返回 ''。 */
+function formatRateTooltip(u, rate) {
+  const outTxt = fmtTokenRate(rate && rate.outputRate);
+  const totTxt = fmtTokenRate(rate && rate.totalRate);
+  if (!outTxt) return '';
+  return '输出速率 ' + outTxt + '（输出 ' + fmtTokens(u.outputTokens) + '）' + (totTxt ? ' · 总吞吐 ' + totTxt : '');
+}
+
 /**
  * 单条任务卡（紧凑 3 行）。
  * showProj=true（选中「全部」且平铺模式）时，第 2 行模型名前加迷你彩色项目角标。
@@ -103,28 +111,45 @@ export function runCardHtml(r, showProj) {
   const shortModel = modelShortName(r.model);
   const statusBar = runStatusClass(r);
   const projName = projectNameOf(r);
+  // 熔断键：仅非空时挂到卡片 title（不占 3 行主干），与卡住提示共存
+  const taskKey = r.taskKey == null ? '' : String(r.taskKey).trim();
   const projBadge = showProj
     ? '<span class="run-proj" title="项目：' + esc(projName) + '" style="color:' + projectColor(projName) + '">' +
         '<i class="proj-dot" style="background:currentColor"></i>' + esc(projName) + '</span>'
     : '';
-  // 第 3 行：迷你 Token / 缓存微条 + 右对齐事件数
+  // 第 3 行：迷你 Token / 缓存微条 + 速率徽标 + 右对齐事件数
+  let miniToks = '<span class="mini-tok" style="opacity:.7">无用量</span>';
+  let miniRate = '';
+  if (hasU) {
+    miniToks = '<span class="mini-tok"><b>' + esc(fmtTokens(u.totalTokens)) + '</b> tok</span>';
+    if (cachePct != null) {
+      miniToks += '<span class="mini-cache" title="缓存命中率 ' + esc(Math.round(cachePct) + '%') + '"><i style="width:' +
+        Math.max(0, Math.min(100, cachePct)).toFixed(1) + '%"></i></span>' +
+        '<span class="mini-tok">' + esc(Math.round(cachePct) + '%') + '</span>';
+    }
+    // 速率徽标：有有效速率才显示；运行中刚起步（耗时 < 500ms）先占位，等 tickTimers 点亮。
+    const rate = liveTokenRate(r);
+    const rateTxt = fmtTokenRate(rate.outputRate);
+    if (rateTxt) {
+      miniRate = '<span class="mini-rate' + (r.status === 'running' ? ' is-live' : '') +
+        '" data-rate="' + esc(r.runId) + '" title="' + esc(formatRateTooltip(u, rate)) + '">' + esc(rateTxt) + '</span>';
+    } else if (r.status === 'running' && u.outputTokens > 0) {
+      miniRate = '<span class="mini-rate is-live" data-rate="' + esc(r.runId) + '" hidden></span>';
+    }
+  }
+  // 卡片容器 title：疑似卡住 + 熔断键（换行拼接，悬浮即可看到完整信息）
+  const cardTips = [];
+  if (stalled) cardTips.push('疑似卡住（>60s 无新事件）');
+  if (taskKey) cardTips.push('熔断键：' + taskKey);
   const miniRow =
-    '<div class="run-mini">' +
-      (hasU
-        ? '<span class="mini-tok"><b>' + esc(fmtTokens(u.totalTokens)) + '</b> tok</span>' +
-          (cachePct != null
-            ? '<span class="mini-cache" title="缓存命中率 ' + esc(Math.round(cachePct) + '%') + '"><i style="width:' +
-              Math.max(0, Math.min(100, cachePct)).toFixed(1) + '%"></i></span>' +
-              '<span class="mini-tok">' + esc(Math.round(cachePct) + '%') + '</span>'
-            : '')
-        : '<span class="mini-tok" style="opacity:.7">无用量</span>') +
+    '<div class="run-mini">' + miniToks + miniRate +
       '<span class="mini-ev">' + esc((r.eventCount ?? '—') + ' 事件') + '</span>' +
     '</div>';
   return '<div class="run ' + esc(statusBar) + sel + (stalled ? ' stalled' : '') + '" data-id="' + esc(r.runId) + '"' +
-      (stalled ? ' title="疑似卡住（>60s 无新事件）"' : '') + '>' +
-    // 第 1 行：标题 + 右侧迷你状态徽标
+      (cardTips.length ? ' title="' + esc(cardTips.join('\n')) + '"' : '') + '>' +
+    // 第 1 行：标题 + 右侧迷你状态徽标（标题悬浮同样附带熔断键，避免被内层 title 挡住）
     '<div class="run-top">' +
-      '<div class="run-title" title="' + esc(title + ' · ' + r.runId) + '">' + esc(title) + '</div>' +
+      '<div class="run-title" title="' + esc(title + ' · ' + r.runId + (taskKey ? '\n熔断键：' + taskKey : '')) + '">' + esc(title) + '</div>' +
       '<span class="badge status-' + esc(r.status) + '">' + esc(STATUS_LABEL[r.status] || r.status) + '</span>' +
     '</div>' +
     // 第 2 行：项目角标（可选）+ 模型短名 + 思考强度 + 右对齐耗时
@@ -132,6 +157,8 @@ export function runCardHtml(r, showProj) {
       projBadge +
       '<span class="run-model" title="' + esc(r.model || '') + '">' + esc(shortModel || r.provider || '—') + '</span>' +
       (effort && effort !== 'off' ? '<span class="badge effort">' + esc(effort) + '</span>' : '') +
+      (r.escalated ? '<span class="badge escalated" title="二线升级">二线</span>' : '') +
+      (r.maxTokens ? '<span class="badge max-tokens" title="输出触及 max-tokens 上限">截断</span>' : '') +
       '<span class="run-dur" data-dur="' + esc(r.runId) + '">' + esc(liveDuration(r)) + '</span>' +
     '</div>' +
     // 第 3 行：Token / 缓存微条 + 事件数
@@ -147,9 +174,13 @@ export function renderRuns() {
   renderProjectBar();
   const runs = getProjectScopedRuns();
   const q = state.runQuery;
+  // 搜索额外纳入熔断键（不区分大小写）：matchRunQuery 的字段集不含 taskKey，
+  // 在 render 层补一条判定，避免为此改动 data/events.js 的通用匹配契约。
+  const ql = q ? String(q).toLowerCase() : '';
+  const taskKeyHit = (r) => ql !== '' && r.taskKey != null && String(r.taskKey).toLowerCase().includes(ql);
   const filtered = runs.filter((r) => {
     if (state.onlyFailed && !isErrorStatus(r.status) && r.status !== 'interrupted') return false;
-    if (!matchRunQuery(r, q)) return false;
+    if (!matchRunQuery(r, q) && !taskKeyHit(r)) return false;
     if (state.statusFilter === 'running') return r.status === 'running';
     if (state.statusFilter === 'error') return isErrorStatus(r.status);
     return true;
@@ -256,6 +287,36 @@ export function tickTimers() {
   strong.forEach((el) => {
     const r = state.runs.find((x) => x.runId === el.dataset.durStrong);
     if (r) el.textContent = liveDuration(r);
+  });
+  // 卡片速率徽标：只对运行中任务重算，空速率隐藏（不写死 0 tok/s）
+  document.querySelectorAll('[data-rate]').forEach((el) => {
+    const r = state.runs.find((x) => x.runId === el.getAttribute('data-rate'));
+    if (!r || r.status !== 'running' || !hasUsage(r.usageSummary)) return;
+    const u = r.usageSummary;
+    const rate = liveTokenRate(r);
+    const txt = fmtTokenRate(rate.outputRate);
+    if (txt) {
+      if (el.hidden) el.hidden = false;
+      if (el.textContent !== txt) el.textContent = txt;
+      el.title = formatRateTooltip(u, rate);
+    } else if (!el.hidden) {
+      el.hidden = true;
+    }
+  });
+  // 详情指标条速率：source 同上（data-rate-strong）
+  document.querySelectorAll('[data-rate-strong]').forEach((el) => {
+    const r = state.runs.find((x) => x.runId === el.getAttribute('data-rate-strong'));
+    if (!r || r.status !== 'running' || !hasUsage(r.usageSummary)) return;
+    const u = r.usageSummary;
+    const rate = liveTokenRate(r);
+    const outTxt = fmtTokenRate(rate.outputRate);
+    if (outTxt) {
+      if (el.hidden) el.hidden = false;
+      if (el.textContent !== outTxt) el.textContent = outTxt;
+      el.title = formatRateTooltip(u, rate);
+    } else if (!el.hidden) {
+      el.hidden = true;
+    }
   });
 }
 

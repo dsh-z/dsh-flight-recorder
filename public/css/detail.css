@@ -47,6 +47,11 @@
   .mm-cache { display: inline-flex; align-items: center; gap: 5px; }
   .mm-cache-bar { position: relative; width: 40px; height: 3px; border-radius: 980px; background: var(--dsh-chip-bg); overflow: hidden; }
   .mm-cache-bar i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--dsh-green); border-radius: 980px; }
+  /* 指标条：Token 速率（运行中轻胶囊高亮，与左侧卡片 mini-rate 视觉呼应） */
+  .mm-rate { color: var(--dsh-blue-ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .mm-rate.is-live { padding: 0 6px; border-radius: 980px; background: var(--dsh-blue-soft); }
+  /* .mm-item 是 inline-flex（作者样式会压过 UA 的 [hidden]），速率清空时必须显式隐藏 */
+  .mm-rate[hidden] { display: none !important; }
   /* 折叠抽屉：默认收起，点「详情 ▾」展开 */
   .meta-drawer { display: none; }
   .meta-drawer.open { display: block; animation: metaDrawerIn 0.18s cubic-bezier(0.16, 1, 0.3, 1) both; }
@@ -92,7 +97,9 @@
   .meta-err .txt { min-width: 0; }
   .timeline-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--dsh-border); flex-shrink: 0; }
   .timeline-bar .spacer { flex: 1; }
-  #timeline { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; scroll-behavior: smooth; }
+  /* overflow-anchor: none —— 流式追加 / 单卡展开时禁止浏览器滚动锚定重定位，
+     避免「内容一变就整列被拽走」；滚动只由 detail.js 在真有新增时显式驱动。 */
+  #timeline { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; scroll-behavior: smooth; overflow-anchor: none; }
   #timeline > *, #fileList > * { flex-shrink: 0; }
   /* 原始事件卡片按类型着色（步骤卡 / 思考块 / 回复块有各自独立配色，不受此影响） */
   .ev-card.t-thinking { border-left-color: var(--dsh-purple); }
@@ -115,7 +122,7 @@
   .ev-summary { margin-top: 8px; white-space: pre-wrap; word-break: break-word; line-height: 1.55; max-height: 200px; overflow: hidden; }
   .ev-summary.muted { color: var(--dsh-muted); font-style: italic; }
   .ev-card.raw-open .ev-summary { max-height: none; }
-  .chev { color: var(--dsh-muted); font-size: 10px; transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1); }
+  .chev { color: var(--dsh-muted); font-size: 10px; transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1); }
   .ev-card.raw-open .chev { transform: rotate(90deg); }
   pre.raw {
     display: none;
@@ -177,18 +184,45 @@
   /* ---------- 步骤卡片：tool_call + tool_result 按 callId 合并 ---------- */
   .step {
     position: relative;
+    /* 单卡展开 / 流式增长的布局与样式影响被隔离在本卡内部，不波及其它卡片。 */
+    contain: layout style;
     background: var(--dsh-surface-2);
     border: 1px solid var(--dsh-border);
     border-left: 3px solid var(--dsh-cyan);
     border-radius: 12px;
     overflow: hidden;
-    transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+    transition:
+      border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }
-  .step:hover { border-color: var(--dsh-border-strong); border-left-color: var(--dsh-cyan); }
+  .step:hover {
+    border-color: var(--dsh-border-strong); border-left-color: var(--dsh-cyan);
+    background-color: var(--dsh-step-hover);
+    box-shadow: var(--dsh-shadow-sm);
+  }
   .step.done { border-left-color: #30D158; }
   .step.failed { border-left-color: var(--dsh-red); background: rgba(255, 59, 48, 0.035); }
-  .step.failed:hover { border-color: rgba(255, 59, 48, 0.45); }
+  .step.failed:hover { border-color: rgba(255, 59, 48, 0.45); background-color: rgba(255, 59, 48, 0.06); }
   .step.pending { border-left-color: var(--dsh-blue); }
+  /* 运行态（.pending 同时挂 .is-running）：柔和呼吸描边 + 内侧微光。
+     只动 ::after 的 opacity，走合成层，不触发重排 / 重绘文字。 */
+  .step.is-running { border-color: rgba(10, 132, 255, 0.30); }
+  .step.is-running::after {
+    content: ''; position: absolute; inset: 0; pointer-events: none;
+    border-radius: inherit; opacity: 0.18;
+    box-shadow: inset 0 0 0 1px rgba(10, 132, 255, 0.34), inset 0 0 26px rgba(10, 132, 255, 0.10);
+    animation: detailRunGlow 2.4s ease-in-out infinite;
+    /* 只对 opacity 走合成层：阴影一次性栅格化，呼吸期间不重绘文字 / 不触发布局。 */
+    will-change: opacity;
+    backface-visibility: hidden;
+  }
+  @keyframes detailRunGlow { 0%, 100% { opacity: 0.14; } 50% { opacity: 0.62; } }
+  [data-theme="light"] .step.is-running { border-color: rgba(0, 113, 227, 0.32); }
+  [data-theme="light"] .step.is-running::after {
+    box-shadow: inset 0 0 0 1px rgba(0, 113, 227, 0.26), inset 0 0 22px rgba(0, 113, 227, 0.07);
+  }
   .step-head {
     display: flex; align-items: center; gap: 7px;
     padding: 7px 11px 7px 9px;
@@ -233,10 +267,32 @@
   .step-status.st-done { color: var(--dsh-green-ink); background: var(--dsh-green-soft); }
   .step-status.st-failed { color: var(--dsh-red-ink); background: var(--dsh-red-soft); }
   .step-status.st-running { color: var(--dsh-blue-ink); background: var(--dsh-blue-soft); animation: dsh-pulse 1.6s ease-in-out infinite; }
-  .step-chev { flex-shrink: 0; font-size: 9px; color: var(--dsh-muted); transition: transform 0.15s ease; }
-  .step.open .step-chev { transform: rotate(90deg); }
-  .step-body { display: none; padding: 0 11px 9px 9px; }
-  .step.open .step-body { display: block; animation: stepIn 0.16s cubic-bezier(0.16, 1, 0.3, 1) both; }
+  .step-chev {
+    flex-shrink: 0; font-size: 9px; color: var(--dsh-muted);
+    transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), color 0.18s ease;
+  }
+  .step.open .step-chev { transform: rotate(90deg); color: var(--dsh-blue-ink); }
+  /* 展开 / 收起：CSS Grid `0fr → 1fr` 行轨过渡（Radix UI Collapsible 方案），
+     JS 只切 .open 类、不读任何布局几何；连点由过渡在当前进度上自然反向衔接。
+     折叠态高度为 0 但内容仍在 DOM（配合 inert 保持键盘语义），不做 display 切换。 */
+  .step-body {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    overflow: hidden;
+    padding: 0 11px 0 9px;
+    transition:
+      grid-template-rows 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .step.open .step-body { grid-template-rows: 1fr; opacity: 1; }
+  /* min-height:0 是 0fr 能真正压到 0 高的关键；overflow:hidden 负责把超出行轨的内容裁掉。
+     展开态底部留白用伪元素承载，折叠时随行轨一起收没，不会残留空隙。 */
+  .step-body-inner { min-height: 0; overflow: hidden; }
+  .step-body-inner::after { content: ''; display: block; height: 9px; }
+  /* 窄屏（responsive-motion.css）用 padding 简写补了 8px 底部内边距，会把折叠态撑出 8px 空隙；
+     这里用更高优先级把底部内边距钉回 0，底部留白统一交给 .step-body-inner::after。 */
+  .step > .step-body { padding-bottom: 0; }
   @keyframes stepIn { from { opacity: 0; transform: translateY(-2px); } to { opacity: 1; transform: none; } }
   .step-sec { margin-top: 5px; }
   .step-sec-k {
@@ -261,18 +317,28 @@
   /* ---------- 思考块：淡紫竖线 + 紫灰卡片，默认折叠 2 行预览 ---------- */
   .think {
     position: relative;
+    contain: layout style;
     background: var(--dsh-think-bg);
     border: 1px solid var(--dsh-border);
     border-radius: 12px;
     padding: 8px 12px 8px 13px;
     overflow: hidden;
-    transition: border-color 0.15s ease, background 0.15s ease;
+    transition:
+      border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }
   .think::before {
     content: ''; position: absolute; left: 0; top: 0; bottom: 0;
     width: 2.5px; background: var(--dsh-think-line);
   }
-  .think:hover { border-color: var(--dsh-border-strong); }
+  .think:hover {
+    border-color: var(--dsh-border-strong);
+    background-color: rgba(175, 82, 222, 0.10);
+    box-shadow: var(--dsh-shadow-sm);
+  }
+  [data-theme="dark"] .think:hover { background-color: rgba(191, 90, 242, 0.12); }
   .think-head {
     display: flex; align-items: center; gap: 7px;
     cursor: pointer; user-select: none; min-width: 0;
@@ -288,28 +354,52 @@
   }
   .think-no { flex-shrink: 0; font-size: 10px; color: var(--dsh-muted); font-variant-numeric: tabular-nums; opacity: .75; }
   .think-time { margin-left: auto; flex-shrink: 0; font-size: 10px; color: var(--dsh-muted); font-variant-numeric: tabular-nums; opacity: .8; }
-  .think-chev { flex-shrink: 0; font-size: 9px; color: var(--dsh-muted); transition: transform 0.15s ease; }
-  .think.open .think-chev { transform: rotate(90deg); }
+  .think-chev {
+    flex-shrink: 0; font-size: 9px; color: var(--dsh-muted);
+    transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), color 0.18s ease;
+  }
+  .think.open .think-chev { transform: rotate(90deg); color: var(--dsh-purple-ink); }
   .think-body {
     margin-top: 5px; font-size: 11.5px; line-height: 1.6; color: var(--dsh-muted);
     white-space: pre-wrap; word-break: break-word;
-    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    /* 固定行高预览：2 行 × 1.6 = 3.2em，底部用柔和渐隐遮罩收口；
+       不再在 display:-webkit-box 与 block 之间切换，收起末帧不会跳行。 */
+    max-height: 3.2em;
     overflow: hidden;
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 78%, rgba(0, 0, 0, 0.55) 92%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 78%, rgba(0, 0, 0, 0.55) 92%, transparent 100%);
+    transition: color 0.2s ease;
   }
-  .think.open .think-body { display: block; -webkit-line-clamp: unset; overflow: visible; color: var(--dsh-text); opacity: .92; animation: stepIn 0.18s cubic-bezier(0.16, 1, 0.3, 1) both; }
+  /* 展开态：高度交还内容（height:auto），遮罩撤销；高度过渡由 detail.js 单次测量驱动。 */
+  .think.open .think-body {
+    max-height: none;
+    overflow: visible;
+    -webkit-mask-image: none;
+    mask-image: none;
+    color: var(--dsh-text); opacity: .92;
+  }
   .think-body .raw-inline { display: none; }
   .think.open .think-body .raw-inline { display: block; margin-top: 6px; }
 
   /* ---------- 文本 / 最终回复块 ---------- */
   .say {
+    contain: layout style;
     background: var(--dsh-card);
     border: 1px solid var(--dsh-border);
     border-left: 3px solid var(--dsh-blue);
     border-radius: 12px;
     padding: 9px 13px;
-    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    transition:
+      border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }
-  .say:hover { border-color: var(--dsh-border-strong); }
+  .say:hover {
+    border-color: var(--dsh-border-strong);
+    background-color: var(--dsh-hover);
+    box-shadow: var(--dsh-shadow-sm);
+  }
   .say.t-final { border-left-color: var(--dsh-green); }
   .say-head { display: flex; align-items: center; gap: 7px; min-width: 0; cursor: pointer; user-select: none; }
   .say-tag {
@@ -323,25 +413,63 @@
     margin-top: 4px; font-size: 12px; line-height: 1.6; color: var(--dsh-text);
     white-space: pre-wrap; word-break: break-word;
   }
-  .say.clamp .say-body { display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; }
+  /* 长回复折叠态：固定 9.4em（约 6 行 × 1.6）预览 + 底部柔和渐隐；展开时不设上限，
+     由 detail.js 的「单次高度过渡」从当前高度平滑长到真实高度。 */
+  .say.clamp .say-body {
+    max-height: 9.4em;
+    overflow: hidden;
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 80%, rgba(0, 0, 0, 0.5) 93%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0%, #000 80%, rgba(0, 0, 0, 0.5) 93%, transparent 100%);
+  }
   .say-more {
     margin-top: 4px; font-size: 10.5px; color: var(--dsh-blue-ink);
     cursor: pointer; user-select: none; display: none;
+    transition: color 0.15s ease;
   }
+  .say-more:hover { text-decoration: underline; }
   .say.clamp .say-more { display: inline-block; }
   .say pre.raw { margin-top: 8px; }
 
   /* ---------- 原始事件（未合并 / 其它类型） ---------- */
   .ev-card {
+    contain: layout style;
     background: var(--dsh-surface-2);
     border: 1px solid var(--dsh-border);
     border-left: 3px solid var(--dsh-border);
     border-radius: 12px;
     padding: 7px 12px;
-    transition: border-color 0.15s ease, background 0.15s ease;
+    transition:
+      border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }
-  .ev-card:hover { border-color: var(--dsh-border-strong); }
+  .ev-card:hover { border-color: var(--dsh-border-strong); background-color: var(--dsh-hover); }
   .ev-card.raw-open { background: var(--dsh-card); }
+
+  /* ---------- 新事件入场：只挂真正新增的卡片，transform + opacity 走 GPU 合成层 ----------
+     选择器带卡片类提升优先级，覆盖 responsive-motion.css 中更弱的 .dsh-enter（该文件后加载）。 */
+  @keyframes detailCardEnter {
+    from { opacity: 0; transform: translate3d(0, 10px, 0) scale(0.985); }
+    to { opacity: 1; transform: none; }
+  }
+  .step.dsh-enter,
+  .think.dsh-enter,
+  .say.dsh-enter,
+  .ev-card.dsh-enter {
+    animation: detailCardEnter 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    will-change: transform, opacity;
+    backface-visibility: hidden;
+  }
+
+  /* ---------- 点击微回弹：按下 0.994，松开沿各卡自身 180ms 曲线回位（只动 transform） ---------- */
+  .step:active,
+  .think:active,
+  .say:active,
+  .ev-card:active {
+    transform: scale(0.994);
+    transition-duration: 90ms;
+  }
 
   .empty {
     flex: 1;
@@ -639,4 +767,53 @@
   .op.read { color: var(--dsh-cyan-ink); background: var(--dsh-cyan-soft); }
   .op.edit { color: var(--dsh-amber-ink); background: var(--dsh-amber-soft); }
   .op.write { color: var(--dsh-red-ink); background: var(--dsh-red-soft); }
+
+  /* ---------- 折叠控件的键盘可见焦点（tabindex=0 的卡片头部） ---------- */
+  .step-head:focus-visible,
+  .think-head:focus-visible,
+  .say-head:focus-visible,
+  .ev-head:focus-visible {
+    outline: 2px solid var(--dsh-blue);
+    outline-offset: -2px;
+    border-radius: 8px;
+  }
+
+  /* ---------- 无障碍降级：系统开启「减少动态效果」时，折叠高度与运行态脉冲一律瞬时落位 ----------
+     与 responsive-motion.css 的全局降级同源；此处再显式锁一遍本文件的动效，
+     避免长文本高度过渡在低性能 / 动效敏感环境下造成眩晕。 */
+  @media (prefers-reduced-motion: reduce) {
+    .step,
+    .step-head,
+    .step-chev,
+    .step-body,
+    .think,
+    .think-head,
+    .think-chev,
+    .think-body,
+    .say,
+    .say-head,
+    .say-body,
+    .say-more,
+    .ev-card,
+    .chev,
+    .step.dsh-enter,
+    .think.dsh-enter,
+    .say.dsh-enter,
+    .ev-card.dsh-enter {
+      transition: none !important;
+      animation: none !important;
+      will-change: auto !important;
+    }
+    /* 平滑滚动同样属于动效：降级时直接落位，避免「瞬时展开 + 缓慢滚到底」的错位感。 */
+    #timeline { scroll-behavior: auto; }
+    /* 运行态呼吸光效与按压回弹一并关闭：状态仍由静态描边表达。 */
+    .step.is-running::after,
+    .step.pending .step-head::after,
+    .step-status.st-running { animation: none !important; }
+    .step.is-running::after { opacity: 0.32; }
+    .step:active,
+    .think:active,
+    .say:active,
+    .ev-card:active { transform: none !important; }
+  }
 

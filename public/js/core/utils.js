@@ -227,6 +227,57 @@ export function fmtTokens(n) {
 }
 export const isStalled = (r) => r && r.status === 'running' && r.stalled === true;
 
+// ---------- Token 速率（纯函数：卡片 / 详情 / 导出共用，切片 2 接入 UI） ----------
+/** 有效耗时（ms）：优先 durationMs；running 用 now-startTime；已结束用 endTime-startTime；无法确定返回 null。 */
+export function elapsedMsOf(run, nowMs = Date.now()) {
+  if (!run) return null;
+  if (run.durationMs != null && Number.isFinite(Number(run.durationMs)) && Number(run.durationMs) >= 0) {
+    return Number(run.durationMs);
+  }
+  const st = toMs(run.startTime);
+  if (run.status === 'running' && st != null) return Math.max(0, nowMs - st);
+  if (st != null) {
+    const ed = toMs(run.endTime);
+    if (ed != null) return Math.max(0, ed - st);
+  }
+  return null;
+}
+
+/** 速率（tok/s）：token 无效 / 耗时不足 500ms 时返回 null，避免短任务毛刺。 */
+export function calcTokenRate(tokens, ms) {
+  const t = Number(tokens);
+  const m = Number(ms);
+  if (!Number.isFinite(t) || t <= 0 || !Number.isFinite(m) || m < 500) return null;
+  return t / (m / 1000);
+}
+
+/** 运行时 Token 速率：优先即时计算；耗时不明确时回退后端预计算的 *TokPerSec 字段。 */
+export function liveTokenRate(run, nowMs = Date.now()) {
+  const u = run && run.usageSummary;
+  if (!u || typeof u !== 'object') return { outputRate: null, totalRate: null };
+  const ms = elapsedMsOf(run, nowMs);
+  if (ms != null) {
+    return {
+      outputRate: calcTokenRate(u.outputTokens, ms),
+      totalRate: calcTokenRate(u.totalTokens, ms),
+    };
+  }
+  const pick = (v) => {
+    const n = Number(v);
+    return v != null && Number.isFinite(n) && n > 0 ? n : null;
+  };
+  return { outputRate: pick(u.outputTokPerSec), totalRate: pick(u.totalTokPerSec) };
+}
+
+/** 速率展示：<100 → "4.2 tok/s"；<1000 → "128 tok/s"；>=1000 → "1.5k tok/s"；无效返回 ''。 */
+export function fmtTokenRate(rate) {
+  if (rate == null || !Number.isFinite(Number(rate)) || Number(rate) <= 0) return '';
+  const r = Number(rate);
+  if (r >= 1000) return (r / 1000).toFixed(1) + 'k tok/s';
+  if (r >= 100) return Math.round(r) + ' tok/s';
+  return r.toFixed(1) + ' tok/s';
+}
+
 /** 归一化缓存命中率：后端（server.mjs）返回的已是 0–100 整数百分比（如 87），仅兼容 0–1 的小数写法。返回 0–100 数值；无效返回 null。 */
 export function pctValue(rate) {
   if (rate == null || rate === '') return null;

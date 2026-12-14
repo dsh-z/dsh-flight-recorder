@@ -26,7 +26,11 @@ param(
     [string]$OutputFile,
     [string]$Title = "",
     [string]$Project = "",
-    [switch]$BindConversation
+    [switch]$BindConversation,
+    # 可选：升级派发标记（仅写入 meta，绝不透传给 run-dsh-agent.ps1）
+    [switch]$Escalated,
+    # 可选：任务键（同 -Escalated，仅用于 meta 溯源，空 / 全空白视为未传）
+    [string]$TaskKey = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -127,6 +131,14 @@ function Write-Meta([hashtable]$Meta) {
     $json.Add('  "startTime": ' + (JsonStr $Meta.startTime))
     $json.Add('  "endTime": ' + (JsonStr $Meta.endTime))
     $json.Add('  "durationMs": ' + $(if ($null -eq $Meta.durationMs) { "null" } else { [string]$Meta.durationMs }))
+    # 可选字段：仅当调用方显式传入才落盘，旧调用方产出的 meta 结构与字节完全不变（100% 向后兼容）
+    if ($Meta["escalated"] -eq $true) {
+        $json.Add('  "escalated": true')
+    }
+    $taskKeyText = [string]$Meta["taskKey"]
+    if (-not [string]::IsNullOrWhiteSpace($taskKeyText)) {
+        $json.Add('  "taskKey": ' + (JsonStr $taskKeyText.Trim()))
+    }
     $jsonText = $json -join ",`n"
     [System.IO.File]::WriteAllText((Join-Path $runsDir ($runId + ".meta.json")), "{`n$jsonText`n}`n", $utf8NoBom)
 }
@@ -216,7 +228,37 @@ if ($effectiveProvider -eq "magpie") {
         Write-GatewayBlock "invalid_response"
         exit 53
     }
-    if ($Model -and $Model.Trim()) {
+    # 面板模型策略：magpie-models.json 存在、enforce=true 且 models 非空时以面板列表为准。
+    # 模型在面板列表中即放行（网关 /v1/models 尚未同步手动添加的模型也不拦截）；否则 exit 53。
+    $panelEnforce = $false
+    $panelModels = @()
+    $panelPolicyFile = Join-Path $runsDir "magpie-models.json"
+    if (Test-Path -LiteralPath $panelPolicyFile -PathType Leaf) {
+        try {
+            $panelRaw = [System.IO.File]::ReadAllText($panelPolicyFile, [System.Text.Encoding]::UTF8)
+            if ($null -ne $panelRaw) { $panelRaw = $panelRaw.TrimStart([char]0xFEFF) }
+            if (-not [string]::IsNullOrWhiteSpace($panelRaw)) {
+                $panelData = $panelRaw | ConvertFrom-Json
+                if ($null -ne $panelData -and $panelData.enforce -eq $true -and $null -ne $panelData.models) {
+                    $panelModels = @($panelData.models | Where-Object {
+                        $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_)
+                    } | ForEach-Object { ([string]$_).Trim() })
+                    if ($panelModels.Count -gt 0) { $panelEnforce = $true }
+                }
+            }
+        } catch {
+            # 策略文件损坏时退回网关列表校验，绝不因读策略失败而误放行 / 误拦截
+            $panelEnforce = $false
+            $panelModels = @()
+        }
+    }
+    if ($panelEnforce) {
+        if (-not ($panelModels -contains $effectiveModel)) {
+            [Console]::Error.WriteLine("模型 '$effectiveModel' 不在 Magpie 面板模型策略中，已拦截本次派发。")
+            Write-GatewayBlock "model_not_in_panel"
+            exit 53
+        }
+    } elseif ($Model -and $Model.Trim()) {
         $gwModels = @()
         if ($null -ne $gwData.data) { $gwModels = @($gwData.data | ForEach-Object { [string]$_.id }) }
         if (-not ($gwModels -contains $Model.Trim())) {
@@ -292,6 +334,10 @@ $meta = [ordered]@{
     endTime          = $null
     durationMs       = $null
 }
+# 可选升级标记 / 任务键：只在显式传入时进入 meta，未传时字典里连键都不存在
+if ($Escalated.IsPresent) { $meta.escalated = $true }
+$taskKeyValue = if ($null -ne $TaskKey) { $TaskKey.Trim() } else { "" }
+if ($taskKeyValue) { $meta.taskKey = $taskKeyValue }
 Write-Meta $meta
 
 function Complete-Run([string]$Status, $ExitCode) {

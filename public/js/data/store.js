@@ -13,7 +13,7 @@ import {
   state, $, dom, API_RUNS, apiRunEvents, apiRunKill, apiRunKillLegacy, apiRunsCleanup, apiFetch,
   isSidecar, POLL_MS, STATUS_LABEL, errorReasonOf,
 } from '../core/state.js';
-import { toast, safeConfirm, safeAlert, fmtTime, fmtTokens, fmtPct, liveDuration, hasUsage } from '../core/utils.js';
+import { toast, safeConfirm, safeAlert, fmtTime, fmtTokens, fmtPct, liveDuration, hasUsage, liveTokenRate, fmtTokenRate } from '../core/utils.js';
 import { trackRunStatuses, setRunNavigator } from '../core/notify.js';
 import { collectFileOps, extractSummary, extractType } from '../data/events.js';
 import { saveProjectFilter, saveGroupByProject, syncGroupBtn } from '../data/projects.js';
@@ -466,6 +466,10 @@ export function buildMarkdownReport() {
     p('- 输出：' + fmtTokens(u.outputTokens));
     p('- 缓存读取：' + fmtTokens(u.cacheReadTokens));
     p('- 总计：' + fmtTokens(u.totalTokens));
+    const tokRate = liveTokenRate(r);
+    const outRateTxt = fmtTokenRate(tokRate.outputRate);
+    const totRateTxt = fmtTokenRate(tokRate.totalRate);
+    if (outRateTxt) p('- 输出速率：' + outRateTxt + (totRateTxt ? '（总吞吐 ' + totRateTxt + '）' : ''));
     p('- 缓存命中率：' + rate);
   } else {
     p('_该任务没有 Token 统计_');

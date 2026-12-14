@@ -10,12 +10,17 @@
 // 另导出给 HTTP 传输层复用的辅助面：getRuns()（指纹缓存）/ takeRunsChanges() /
 //       invalidateRuns() / cleanupRunsWithStatus(payload)
 //       deleteRunWithStatus(payload) / deleteProjectRunsWithStatus(payload)
+//       readRecentGatewayBlocks() / deleteGatewayBlock(payload) / clearGatewayBlocks() /
+//       readMagpieModelPolicy() / updateMagpieModelPolicy(payload) /
+//       readMagpieAutostart() / updateMagpieAutostart(payload) /
+//       resolveMagpieExePath() / buildMagpieAutostartCommand() /
+//       normalizeProjectNameKey(name)
 // 末尾再导出 buildSidecarHtml(publicDir)：Sidecar 单文件前端打包（内联 6 CSS + 17 ESM IIFE）。
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 
 /** 运行日志根目录：~/.dsh-runs */
 export const RUNS_DIR = path.join(os.homedir(), '.dsh-runs');
@@ -68,7 +73,58 @@ function tokenCount(value) {
 }
 
 function emptyUsageSummary() {
-  return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0, cacheHitRate: 0 };
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    totalTokens: 0,
+    cacheHitRate: 0,
+    outputTokPerSec: null,
+    totalTokPerSec: null,
+  };
+}
+
+/** 防短时毛刺：有效耗时低于 500ms 时速率无统计意义，一律给 null（不展示 0/Infinity）。 */
+const MIN_RATE_MS = 500;
+
+/**
+ * 由 usage 汇总 + meta 推导 Token 速率（tok/s），保留 1 位小数。
+ * 有效耗时优先级：meta.durationMs > (done) endTime-startTime > (running) lastEventMs/now-startTime。
+ * @returns {{outputTokPerSec: number|null, totalTokPerSec: number|null}}
+ */
+function computeUsageRates(usageSummary, meta, lastEventMs) {
+  const out = { outputTokPerSec: null, totalTokPerSec: null };
+  if (!usageSummary || typeof usageSummary !== 'object') return out;
+  const m = meta && typeof meta === 'object' ? meta : {};
+
+  let elapsedMs = null;
+  const durationMs = Number(m.durationMs);
+  if (Number.isFinite(durationMs) && durationMs > 0) {
+    elapsedMs = durationMs;
+  } else {
+    const startMs = parseTimeMs(m.startTime);
+    if (startMs !== null) {
+      if (m.status !== 'running') {
+        const endMs = parseTimeMs(m.endTime);
+        if (endMs !== null && endMs > startMs) elapsedMs = endMs - startMs;
+      } else {
+        const refMs = lastEventMs != null && lastEventMs > startMs ? lastEventMs : Date.now();
+        elapsedMs = refMs - startMs;
+      }
+    }
+  }
+
+  if (!Number.isFinite(elapsedMs) || elapsedMs < MIN_RATE_MS) return out;
+  const sec = elapsedMs / 1000;
+  const outputTokens = Number(usageSummary.outputTokens);
+  const totalTokens = Number(usageSummary.totalTokens);
+  if (Number.isFinite(outputTokens) && outputTokens > 0) {
+    out.outputTokPerSec = Math.round((outputTokens / sec) * 10) / 10;
+  }
+  if (Number.isFinite(totalTokens) && totalTokens > 0) {
+    out.totalTokPerSec = Math.round((totalTokens / sec) * 10) / 10;
+  }
+  return out;
 }
 
 function listMetaFiles() {
@@ -363,6 +419,9 @@ function extractErrorText(data) {
 /**
  * 扫描 .jsonl：统计事件数、聚合 usage、计算最后事件时间、记录最后一条异常文本。
  * usage 可能出现在 status/step_end，也可能出现在任意带 usage 对象的事件中，逐条累加。
+ * maxTokens：命中 type === 'final' 且 reason.kind === 'max-tokens' 即置 true——
+ *            这正是「模型把输出写到上限被截断」的收尾方式，进程仍可能以退出码 0 / status=done 结束，
+ *            因此绝不能只靠退出码判定，必须在事件流里单独识别。
  */
 function scanJsonl(file) {
   const result = {
@@ -371,6 +430,7 @@ function scanJsonl(file) {
     lastEventMs: null,
     mtimeMs: null,
     errorReason: '',
+    maxTokens: false,
   };
   try {
     const st = fs.statSync(file);
@@ -414,6 +474,10 @@ function scanJsonl(file) {
 
     const errorText = extractErrorText(data);
     if (errorText) result.errorReason = errorText;
+
+    if (data.type === 'final' && data.reason && typeof data.reason === 'object' && data.reason.kind === 'max-tokens') {
+      result.maxTokens = true;
+    }
   }
 
   if (lastTs !== null && (result.lastEventMs === null || lastTs > result.lastEventMs)) result.lastEventMs = lastTs;
@@ -526,6 +590,8 @@ function computeStalled(run, now) {
 // → ③ workDir 向上最多 4 层查找 .dsh-project 锚点文件
 // → ④ workDir 向上最多 4 层寻找含 .git / .ai-memory 的目录
 // → ⑤ workDir 末段目录名 → 未分类。同批任务再按「最短祖先路径」做子目录二次归并。
+// 防误吸：workDir 自身已是独立仓库根（含 .git / .ai-memory）或同 workDir 已有显式项目名时，
+// 不再被父目录（如 03-桌面与效率工具）的最短祖先吸走。
 // 标记探测结果按目录缓存，避免同一祖先被反复 statSync。
 // ---------------------------------------------------------------------------
 const PROJECT_MARKERS = ['.git', '.ai-memory'];
@@ -533,6 +599,8 @@ const PROJECT_ASCEND_LIMIT = 4;
 const PROJECT_PROBE_CACHE_MAX = 1024;
 const PROJECT_UNCATEGORIZED_NAME = '未分类';
 const PROJECT_UNCATEGORIZED_KEY = 'uncategorized';
+/** 用户主目录：绝不被认作项目根（否则 C:\Users\30201 会变成名为 30201 的假项目）。 */
+const PROJECT_HOME_DIR = normalizeProjectDir(os.homedir()).toLowerCase();
 const projectProbeCache = new Map();
 
 /** 统一分隔符为 `/`、去掉末尾多余的 `/`（保留盘符根 `C:/` 与 UNC 前缀 `//`）。 */
@@ -584,7 +652,10 @@ function projectParentDir(dir) {
 function findProjectMarkerRoot(dir) {
   let cur = dir;
   for (let depth = 0; depth <= PROJECT_ASCEND_LIMIT; depth++) {
-    if (probeProjectDir(cur).marker) return cur;
+    // 主目录即使含 .git / .ai-memory 也不是项目根：跳过并继续向上找。
+    if (!PROJECT_HOME_DIR || cur.toLowerCase() !== PROJECT_HOME_DIR) {
+      if (probeProjectDir(cur).marker) return cur;
+    }
     const parent = projectParentDir(cur);
     if (!parent || parent === cur) return '';
     cur = parent;
@@ -624,9 +695,16 @@ function findDshProjectAnchor(dir) {
  * @param {object} [convMap] 会话绑定映射（缺省时按需读取）
  */
 function deriveProjectEntry(meta, convMap) {
+  const dir = normalizeProjectDir(meta && meta.workDir);
   const explicit = meta && typeof meta.project === 'string' ? meta.project.trim() : '';
   if (explicit) {
-    return { explicit: true, path: '', projectName: explicit, projectKey: explicit.toLowerCase() };
+    return {
+      explicit: true,
+      path: '',
+      workDir: dir,
+      projectName: explicit,
+      projectKey: normalizeProjectNameKey(explicit),
+    };
   }
 
   const conversationId = String((meta && meta.conversationId) || '').trim();
@@ -635,24 +713,69 @@ function deriveProjectEntry(meta, convMap) {
     const bound = bindings && typeof bindings[conversationId] === 'string' ? bindings[conversationId].trim() : '';
     if (bound) {
       // explicit: true — 防止 mergeProjectEntries 把它按 workDir 吞并回父工作区。
-      return { explicit: true, path: '', projectName: bound, projectKey: bound.toLowerCase() };
+      return {
+        explicit: true,
+        path: '',
+        workDir: dir,
+        projectName: bound,
+        projectKey: normalizeProjectNameKey(bound),
+      };
     }
   }
 
-  const dir = normalizeProjectDir(meta && meta.workDir);
   if (!dir) {
-    return { explicit: false, path: '', projectName: PROJECT_UNCATEGORIZED_NAME, projectKey: PROJECT_UNCATEGORIZED_KEY };
+    return {
+      explicit: false,
+      path: '',
+      workDir: '',
+      ownRoot: false,
+      projectName: PROJECT_UNCATEGORIZED_NAME,
+      projectKey: PROJECT_UNCATEGORIZED_KEY,
+    };
   }
   const anchorName = findDshProjectAnchor(dir);
   if (anchorName) {
-    return { explicit: true, path: '', projectName: anchorName, projectKey: anchorName.toLowerCase() };
+    return {
+      explicit: true,
+      path: '',
+      workDir: dir,
+      projectName: anchorName,
+      projectKey: normalizeProjectNameKey(anchorName),
+    };
+  }
+  // workDir 就是用户主目录：不产生 <用户名> 假项目，直接归入未分类。
+  if (PROJECT_HOME_DIR && dir.toLowerCase() === PROJECT_HOME_DIR) {
+    return {
+      explicit: false,
+      path: '',
+      workDir: dir,
+      ownRoot: false,
+      projectName: PROJECT_UNCATEGORIZED_NAME,
+      projectKey: PROJECT_UNCATEGORIZED_KEY,
+    };
   }
   const root = findProjectMarkerRoot(dir);
   const name = dirBaseName(root || dir);
-  return { explicit: false, path: dir, projectName: name, projectKey: name.toLowerCase() };
+  // ownRoot：workDir 自身就是独立仓库根（含 .git / .ai-memory），子仓库不再被父目录最短祖先吸走。
+  return {
+    explicit: false,
+    path: dir,
+    workDir: dir,
+    ownRoot: probeProjectDir(dir).marker,
+    projectName: name,
+    projectKey: normalizeProjectNameKey(name),
+  };
 }
 
-/** 子目录二次归并：路径 B 若在路径 A 之下，统一归到更短的祖先 A 的项目。 */
+/**
+ * 子目录二次归并：路径 B 若在路径 A 之下，统一归到祖先 A 的项目。
+ * 防误吸规则（v1.2）：
+ * ① 同 workDir 已有显式项目名（meta.project / 会话绑定 / .dsh-project）时，该目录的
+ *   无标记记录保留自身派生名，不再被父目录最短祖先吞并（显式名只属于该条记录，不向下传染）；
+ * ② workDir 自身就是独立仓库根（含 .git / .ai-memory）的条目，绝不被父目录最短祖先吞并
+ *   —— 典型：03-桌面与效率工具/tools/dsh-flight-recorder 自身是仓库，不再回归父目录；
+ * ③ 其余条目优先归入「最近的」独立仓库根祖先，没有仓库根祖先时才退回最短祖先。
+ */
 function mergeProjectEntries(entries) {
   const byPath = new Map();
   for (const e of entries) {
@@ -660,20 +783,114 @@ function mergeProjectEntries(entries) {
     const key = e.path.toLowerCase();
     if (!byPath.has(key)) byPath.set(key, e);
   }
+  const explicitByWorkDir = new Map();
+  for (const e of entries) {
+    if (!e.explicit || !e.workDir) continue;
+    const key = e.workDir.toLowerCase();
+    if (!explicitByWorkDir.has(key)) explicitByWorkDir.set(key, e);
+  }
   const ancestors = [...byPath.keys()].sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0));
+  const isAncestorOf = (cand, lower) => lower.startsWith(cand.endsWith('/') ? cand : cand + '/');
   for (const e of entries) {
     if (e.explicit || !e.path) continue;
     const lower = e.path.toLowerCase();
-    let hit = null;
+    // ① 同 workDir 已有显式项目名：该目录已被显式项目声明，保留自身派生命名即可。
+    if (explicitByWorkDir.has(lower)) continue;
+    let shortest = null;
+    let nearestRoot = null;
+    let nearestRootLen = -1;
     for (const cand of ancestors) {
       if (cand === lower) continue;
       if (cand.length >= lower.length) break; // 已按长度升序：更长的路径不可能是祖先
-      if (lower.startsWith(cand.endsWith('/') ? cand : cand + '/')) { hit = byPath.get(cand); break; }
+      if (!isAncestorOf(cand, lower)) continue;
+      const candEntry = byPath.get(cand);
+      if (!shortest) shortest = candEntry;
+      if (candEntry && candEntry.ownRoot && cand.length > nearestRootLen) {
+        nearestRoot = candEntry;
+        nearestRootLen = cand.length;
+      }
     }
+    // ② 自身是独立仓库根：任何祖先都不得接管；③ 否则优先最近的仓库根祖先。
+    const hit = e.ownRoot ? null : (nearestRoot || shortest);
     if (hit) {
       e.projectName = hit.projectName;
       e.projectKey = hit.projectKey;
     }
+  }
+  return entries;
+}
+
+/**
+ * 迭代 / 版本后缀白名单（在规范化键尾部匹配）：
+ * 二改 / 三改 … 十改、改版、备份、副本、v2 / v3…、copy、bak。
+ */
+const PROJECT_NAME_SUFFIX_RE = /(?:[二三四五六七八九十]改|改版|备份|副本|v\d{1,2}|copy|bak)$/;
+
+/**
+ * 项目名称规范化键：去空格 / `-` / `_` 并转小写，再剥离末尾迭代 / 版本后缀。
+ * 例：feiyuapi-widget、FeiYuApiWidget、feiyu_api_widget → feiyuapiwidget。
+ * 迭代名合并：Eta二改 / Eta-改版 / Eta v2 / Eta副本 → eta（后端与 public/js/data/projects.js 必须逐字一致）。
+ * 安全阀：仅当剥离后剩余长度 >= 2 时生效，`v2` / `二改` 这类纯后缀短名原样保留；
+ * 循环剥离以支持叠加后缀（如 `Eta二改备份` → eta）。
+ */
+export function normalizeProjectNameKey(name) {
+  let key = String(name == null ? '' : name).replace(/[\s\-_]+/g, '').toLowerCase();
+  for (;;) {
+    if (!PROJECT_NAME_SUFFIX_RE.test(key)) break;
+    const stripped = key.replace(PROJECT_NAME_SUFFIX_RE, '');
+    if (stripped.length < 2) break;
+    if (stripped === key) break;
+    key = stripped;
+  }
+  return key;
+}
+
+/** 名称「更规范」判定：含大写字母或中文的名称优先作为主项目名。 */
+function isPrettierProjectName(name) {
+  return /[A-Z\u4e00-\u9fff]/.test(String(name || ''));
+}
+
+/**
+ * 同一规范化键下的自动合并（以项目名称为主）：
+ * 统计每种写法出现次数，取次数最多者为主项目名；次数相同优先含大写/中文的更规范写法。
+ * 未分类不参与合并。
+ */
+function mergeProjectNamesByName(entries) {
+  const groups = new Map(); // 规范键 -> Map<原名称, 次数>
+  for (const e of entries) {
+    if (!e || !e.projectName || e.projectKey === PROJECT_UNCATEGORIZED_KEY) continue;
+    const key = normalizeProjectNameKey(e.projectName);
+    if (!key) continue;
+    let counts = groups.get(key);
+    if (!counts) {
+      counts = new Map();
+      groups.set(key, counts);
+    }
+    counts.set(e.projectName, (counts.get(e.projectName) || 0) + 1);
+  }
+
+  const canonical = new Map(); // 规范键 -> 主项目名
+  for (const [key, counts] of groups) {
+    let bestName = '';
+    let bestCount = -1;
+    let bestPrettier = false;
+    for (const [name, count] of counts) {
+      const prettier = isPrettierProjectName(name);
+      if (count > bestCount || (count === bestCount && prettier && !bestPrettier)) {
+        bestName = name;
+        bestCount = count;
+        bestPrettier = prettier;
+      }
+    }
+    canonical.set(key, bestName);
+  }
+
+  for (const e of entries) {
+    if (!e || !e.projectName || e.projectKey === PROJECT_UNCATEGORIZED_KEY) continue;
+    const hit = canonical.get(normalizeProjectNameKey(e.projectName));
+    if (!hit) continue;
+    e.projectName = hit;
+    e.projectKey = normalizeProjectNameKey(hit);
   }
   return entries;
 }
@@ -705,6 +922,9 @@ function loadRuns() {
     maybeHealRun(meta, runId, scan);
     const lastEventTime = resolveLastEventTime(scan, meta);
     const lastMs = parseTimeMs(lastEventTime);
+    const rates = computeUsageRates(scan.usageSummary, meta, lastMs);
+    scan.usageSummary.outputTokPerSec = rates.outputTokPerSec;
+    scan.usageSummary.totalTokPerSec = rates.totalTokPerSec;
     const project = deriveProjectEntry(meta, convMap);
     projectEntries.push(project);
     runs.push({
@@ -716,10 +936,12 @@ function loadRuns() {
       usageSummary: scan.usageSummary,
       lastEventTime,
       errorReason: resolveErrorReason(meta, scan),
+      maxTokens: scan.maxTokens === true,
       stalled: meta.status === 'running' && lastMs !== null && Date.now() - lastMs > STALL_MS,
     });
   }
   mergeProjectEntries(projectEntries);
+  mergeProjectNamesByName(projectEntries);
   for (let i = 0; i < runs.length; i++) {
     runs[i].projectName = projectEntries[i].projectName;
     runs[i].projectKey = projectEntries[i].projectKey;
@@ -1190,6 +1412,409 @@ function countGatewayBlocks() {
   }
 }
 
+/** 原子写文本：同目录临时文件 + rename，避免读到半截 JSON。 */
+function writeTextAtomic(file, text) {
+  const tmp = file + '.tmp-' + process.pid + '-' + Date.now();
+  try {
+    fs.writeFileSync(tmp, text, 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* 清理临时文件失败忽略 */ }
+    throw err;
+  }
+}
+
+/**
+ * 删除一条网关拦截记录（按 ts / model / title 精确匹配；至少提供一个字段，多个字段取 AND）。
+ * 只移除最新一条匹配行，其余行（含无法解析的历史行）原样保留并原子重写。
+ * @param {{ts?: string, model?: string, title?: string}} payload
+ * @returns {{status:number, body:object}}
+ */
+export function deleteGatewayBlock(payload = {}) {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const ts = String(p.ts == null ? '' : p.ts).trim();
+  const model = String(p.model == null ? '' : p.model).trim();
+  const title = String(p.title == null ? '' : p.title).trim();
+  if (!ts && !model && !title) {
+    return { status: 400, body: { ok: false, error: '至少需要提供 ts / model / title 之一' } };
+  }
+
+  let text = '';
+  try {
+    if (!fs.existsSync(GATEWAY_BLOCKS_FILE)) {
+      return { status: 404, body: { ok: false, error: '未找到匹配的网关拦截记录' } };
+    }
+    text = readText(GATEWAY_BLOCKS_FILE);
+  } catch (err) {
+    return { status: 500, body: { ok: false, error: '读取网关拦截记录失败' } };
+  }
+
+  const lines = text.split(/\r?\n/);
+  let hitIndex = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    let obj = null;
+    try { obj = JSON.parse(line); } catch { obj = null; }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
+    const hit = (!ts || String(obj.ts || '').trim() === ts)
+      && (!model || String(obj.model || '').trim() === model)
+      && (!title || String(obj.title || '').trim() === title);
+    if (hit) {
+      hitIndex = i;
+      break; // 只删最新一条匹配记录（从文件尾部向前找）
+    }
+  }
+
+  if (hitIndex < 0) {
+    return { status: 404, body: { ok: false, error: '未找到匹配的网关拦截记录' } };
+  }
+
+  const kept = lines.filter((line, index) => index !== hitIndex);
+  try {
+    writeTextAtomic(GATEWAY_BLOCKS_FILE, kept.join('\n'));
+  } catch (err) {
+    return { status: 500, body: { ok: false, error: '写入网关拦截记录失败' } };
+  }
+  const remaining = kept.filter((line) => line.trim()).length;
+  return { status: 200, body: { ok: true, removed: 1, remaining, total: remaining } };
+}
+
+/**
+ * 清空网关拦截记录（直接删除 gateway-blocks.jsonl，幂等）。
+ * @returns {{status:number, body:object}}
+ */
+export function clearGatewayBlocks() {
+  let cleared = 0;
+  let existed = false;
+  try {
+    if (fs.existsSync(GATEWAY_BLOCKS_FILE)) {
+      existed = true;
+      cleared = countGatewayBlocks();
+      fs.rmSync(GATEWAY_BLOCKS_FILE, { force: true });
+    }
+  } catch (err) {
+    return { status: 500, body: { ok: false, error: '清空网关拦截记录失败' } };
+  }
+  return { status: 200, body: { ok: true, cleared, existed } };
+}
+
+/** Magpie 面板模型策略文件：{ enforce: boolean, models: string[] } */
+export const MAGPIE_MODELS_FILE = path.join(RUNS_DIR, 'magpie-models.json');
+/** Magpie 面板模型策略默认值：未配置时放行（models 为空 → 闸门不生效）。 */
+const MAGPIE_POLICY_DEFAULT_ENFORCE = true;
+const MAGPIE_POLICY_MAX_MODELS = 200;
+const MAGPIE_MODEL_MAX_LEN = 200;
+
+/** 宽松布尔解析：true/false、1/0、yes/no、on/off；无法识别返回 null。 */
+function parsePolicyBoolean(value) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value !== 0 : null;
+  if (typeof value === 'string') {
+    const s = value.trim().toLowerCase();
+    if (s === 'true' || s === '1' || s === 'yes' || s === 'on') return true;
+    if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false;
+  }
+  return null;
+}
+
+/** 模型列表清洗：字符串、去首尾空白、去空、按大小写不敏感去重、限量截断。 */
+function sanitizeModelList(input) {
+  if (!Array.isArray(input)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of input) {
+    if (typeof item !== 'string') continue;
+    let name = item.trim();
+    if (!name) continue;
+    if (name.length > MAGPIE_MODEL_MAX_LEN) name = name.slice(0, MAGPIE_MODEL_MAX_LEN).trim();
+    const key = name.toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+    if (out.length >= MAGPIE_POLICY_MAX_MODELS) break;
+  }
+  return out;
+}
+
+/**
+ * 读取 Magpie 面板模型策略；文件缺失 / 损坏一律回退默认值，绝不抛异常。
+ * @returns {{enforce:boolean, models:string[], file:string, exists:boolean, error:string}}
+ */
+export function readMagpieModelPolicy() {
+  const policy = {
+    enforce: MAGPIE_POLICY_DEFAULT_ENFORCE,
+    models: [],
+    file: MAGPIE_MODELS_FILE,
+    exists: false,
+    error: '',
+  };
+  try {
+    if (!fs.existsSync(MAGPIE_MODELS_FILE)) return policy;
+    policy.exists = true;
+    let obj;
+    try {
+      obj = JSON.parse(readText(MAGPIE_MODELS_FILE));
+    } catch (err) {
+      policy.error = 'invalid json';
+      return policy;
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      policy.error = 'invalid format';
+      return policy;
+    }
+    if (obj.enforce !== undefined) {
+      const enforce = parsePolicyBoolean(obj.enforce);
+      if (enforce !== null) policy.enforce = enforce;
+    }
+    policy.models = sanitizeModelList(obj.models);
+    return policy;
+  } catch (err) {
+    policy.error = (err && err.message) || String(err);
+    return policy;
+  }
+}
+
+/** 持久化模型策略（UTF-8 无 BOM，2 空格缩进，原子覆盖）。 */
+function saveMagpieModelPolicy(policy) {
+  fs.mkdirSync(RUNS_DIR, { recursive: true });
+  const text = JSON.stringify({ enforce: !!policy.enforce, models: policy.models }, null, 2) + '\n';
+  writeTextAtomic(MAGPIE_MODELS_FILE, text);
+}
+
+/**
+ * 更新 Magpie 面板模型策略。
+ * action：add / remove / sync / toggle_enforce；add/remove 需 model，sync 需 models（数组）。
+ * 任意 action 都可附带 enforce 显式覆盖开关状态。
+ * @param {{action?:string, model?:string, models?:string[], enforce?:boolean|string|number}} payload
+ * @returns {{status:number, body:object}}
+ */
+export function updateMagpieModelPolicy(payload = {}) {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const action = String(p.action || '').trim().toLowerCase();
+  if (!['add', 'remove', 'sync', 'toggle_enforce'].includes(action)) {
+    return { status: 400, body: { ok: false, error: 'action 必须为 add / remove / sync / toggle_enforce 之一' } };
+  }
+
+  // 显式 enforce 优先（任一 action 均可附带）；非法值直接拒绝，不落盘。
+  let enforceOverride;
+  if (p.enforce !== undefined) {
+    const parsed = parsePolicyBoolean(p.enforce);
+    if (parsed === null) {
+      return { status: 400, body: { ok: false, error: 'enforce 必须为布尔值' } };
+    }
+    enforceOverride = parsed;
+  }
+
+  const current = readMagpieModelPolicy();
+  const models = current.models.slice();
+  let enforce = enforceOverride === undefined ? current.enforce : enforceOverride;
+  let added = false;
+  let removed = false;
+
+  if (action === 'add') {
+    const model = String(p.model == null ? '' : p.model).trim();
+    if (!model) return { status: 400, body: { ok: false, error: 'model 不能为空' } };
+    const key = model.toLowerCase();
+    if (!models.some((m) => m.toLowerCase() === key)) {
+      if (models.length >= MAGPIE_POLICY_MAX_MODELS) {
+        return { status: 400, body: { ok: false, error: `模型数量不能超过 ${MAGPIE_POLICY_MAX_MODELS}` } };
+      }
+      models.push(model.length > MAGPIE_MODEL_MAX_LEN ? model.slice(0, MAGPIE_MODEL_MAX_LEN) : model);
+      added = true;
+    }
+  } else if (action === 'remove') {
+    const model = String(p.model == null ? '' : p.model).trim();
+    if (!model) return { status: 400, body: { ok: false, error: 'model 不能为空' } };
+    // 首次删除兜底：策略文件尚不存在（或列表为空且文件缺失）时，若入参携带基线
+    // models 数组，先用基线初始化再剔除目标模型，避免落盘 { enforce: true, models: [] }
+    // 导致面板显示"列表为空"。
+    if (!current.exists && models.length === 0 && Array.isArray(p.models)) {
+      models.push(...sanitizeModelList(p.models));
+    }
+    const key = model.toLowerCase();
+    for (let i = models.length - 1; i >= 0; i--) {
+      if (models[i].toLowerCase() === key) {
+        models.splice(i, 1);
+        removed = true;
+      }
+    }
+  } else if (action === 'sync') {
+    if (!Array.isArray(p.models)) {
+      return { status: 400, body: { ok: false, error: 'sync 需要 models 数组' } };
+    }
+    models.length = 0;
+    models.push(...sanitizeModelList(p.models));
+  } else if (action === 'toggle_enforce') {
+    if (enforceOverride === undefined) enforce = !current.enforce;
+  }
+
+  try {
+    saveMagpieModelPolicy({ enforce, models });
+  } catch (err) {
+    return { status: 500, body: { ok: false, error: '保存模型策略失败' } };
+  }
+  const modelPolicy = readMagpieModelPolicy();
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      action,
+      added,
+      removed,
+      enforce: modelPolicy.enforce,
+      models: modelPolicy.models,
+      modelPolicy,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Magpie 开机自启：HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MagpieGateway
+// 全部读写走 reg.exe（execFile，参数数组，绝不拼接 shell 字符串）。
+// ---------------------------------------------------------------------------
+const MAGPIE_RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+const MAGPIE_RUN_VALUE = 'MagpieGateway';
+const MAGPIE_DEFAULT_EXE = 'C:\\Users\\30201\\.dsh\\magpie\\backend\\current\\magpie.exe';
+
+/** 默认 reg.exe 执行器：返回 { code, stdout, stderr, error }，不抛异常。 */
+function defaultRegExec(args) {
+  return new Promise((resolve) => {
+    const done = (err, stdout, stderr) => {
+      let code = 0;
+      let error = '';
+      if (err) {
+        if (typeof err.code === 'string') error = err.code; // ENOENT / EACCES ...
+        code = typeof err.code === 'number' ? err.code : 1;
+      }
+      resolve({ code, error, stdout: String(stdout || ''), stderr: String(stderr || '') });
+    };
+    try {
+      execFile('reg.exe', args, { windowsHide: true, timeout: 5000, encoding: 'utf8' }, done);
+    } catch (err) {
+      resolve({ code: 1, error: (err && err.code) || 'ERR', stdout: '', stderr: (err && err.message) || String(err) });
+    }
+  });
+}
+
+/** 解析 reg query 输出中的 MagpieGateway 值数据（REG_SZ / REG_EXPAND_SZ）。 */
+function parseRegQueryCommand(stdout) {
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    const idx = line.indexOf(MAGPIE_RUN_VALUE);
+    if (idx < 0) continue;
+    const m = line.slice(idx + MAGPIE_RUN_VALUE.length).match(/^\s+REG_(?:SZ|EXPAND_SZ)\s+(.+)$/);
+    if (m) return m[1].trim();
+  }
+  return '';
+}
+
+/**
+ * 探测 Magpie 可执行文件路径：优先显式 options.magpieExePath，其次历史固定路径，
+ * 最后 os.homedir() 下的标准安装路径；均不存在时返回 homedir 路径（exeExists=false）。
+ */
+export function resolveMagpieExePath(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const override = typeof opts.magpieExePath === 'string' ? opts.magpieExePath.trim() : '';
+  if (override) return override;
+  const homePath = path.join(os.homedir(), '.dsh', 'magpie', 'backend', 'current', 'magpie.exe');
+  const candidates = [MAGPIE_DEFAULT_EXE, homePath];
+  for (const candidate of candidates) {
+    try { if (fs.statSync(candidate).isFile()) return candidate; } catch { /* 该候选不存在 */ }
+  }
+  return homePath;
+}
+
+/** 自启命令行：`"<magpieExePath>" tray`（路径始终加引号，避免空格被截断）。 */
+export function buildMagpieAutostartCommand(exePath) {
+  return '"' + String(exePath || '').trim() + '" tray';
+}
+
+/**
+ * 读取开机自启状态。options.regExec 为测试注入的执行器（避免触碰真实注册表）。
+ * @returns {Promise<{supported:boolean, enabled:boolean, exeExists:boolean, command:string}>}
+ */
+export async function readMagpieAutostart(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const exePath = resolveMagpieExePath(opts);
+  const command = buildMagpieAutostartCommand(exePath);
+  let exeExists = false;
+  try { exeExists = fs.statSync(exePath).isFile(); } catch { exeExists = false; }
+
+  const injected = typeof opts.regExec === 'function';
+  const status = { supported: injected || process.platform === 'win32', enabled: false, exeExists, command };
+  if (!status.supported) return status;
+
+  const regExec = injected ? opts.regExec : defaultRegExec;
+  try {
+    const res = await regExec(['query', MAGPIE_RUN_KEY, '/v', MAGPIE_RUN_VALUE]);
+    if (res && res.error === 'ENOENT') {
+      status.supported = false; // 系统无 reg.exe（非 Windows / 精简环境）
+      return status;
+    }
+    if (res && res.code === 0) {
+      const current = parseRegQueryCommand(res.stdout);
+      status.enabled = !!current && current.toLowerCase() === command.toLowerCase();
+    }
+  } catch (err) {
+    // 查询失败按未启用处理（自启状态不是派发阻断项）
+  }
+  return status;
+}
+
+/**
+ * 启用 / 禁用 Magpie 开机自启。payload { enabled: boolean }。
+ * @returns {Promise<{status:number, body:object}>}
+ */
+export async function updateMagpieAutostart(payload = {}, options = {}) {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const enabled = parsePolicyBoolean(p.enabled);
+  if (enabled === null) {
+    return { status: 400, body: { ok: false, error: 'enabled 必须为布尔值' } };
+  }
+
+  const opts = options && typeof options === 'object' ? options : {};
+  const current = await readMagpieAutostart(opts);
+  if (!current.supported) {
+    return { status: 400, body: { ok: false, error: '当前平台不支持开机自启', magpieAutostart: current } };
+  }
+  if (enabled && !current.exeExists) {
+    return {
+      status: 400,
+      body: { ok: false, error: '未找到 Magpie 可执行文件，无法启用开机自启', magpieAutostart: current },
+    };
+  }
+
+  const regExec = typeof opts.regExec === 'function' ? opts.regExec : defaultRegExec;
+  try {
+    if (enabled) {
+      const res = await regExec([
+        'add', MAGPIE_RUN_KEY, '/v', MAGPIE_RUN_VALUE, '/t', 'REG_SZ', '/d', current.command, '/f',
+      ]);
+      if (!res || res.code !== 0) {
+        return { status: 500, body: { ok: false, error: '写入开机自启注册表失败', magpieAutostart: current } };
+      }
+    } else {
+      const res = await regExec(['delete', MAGPIE_RUN_KEY, '/v', MAGPIE_RUN_VALUE, '/f']);
+      // 值本就不存在（reg 返回 1 且提示 unable to find）视为成功，保证幂等。
+      const notFound = res && res.code !== 0 && /unable to find|找不到/i.test(String(res.stderr || ''));
+      if (res && res.code !== 0 && !notFound) {
+        return { status: 500, body: { ok: false, error: '删除开机自启注册表失败', magpieAutostart: current } };
+      }
+    }
+  } catch (err) {
+    return {
+      status: 500,
+      body: { ok: false, error: (err && err.message) || String(err), magpieAutostart: current },
+    };
+  }
+
+  const after = await readMagpieAutostart(opts);
+  return {
+    status: 200,
+    body: { ok: true, enabled: after.enabled, magpieAutostart: after },
+  };
+}
+
 /**
  * 系统健康诊断（GET /api/health 唯一数据源）：运行目录、Magpie 网关探测、网关拦截记录。
  * 内部每一步均自带容错，整体绝不抛异常；网络探测默认 1500ms 超时。
@@ -1312,6 +1937,31 @@ export async function checkSystemHealth(options = {}) {
   }
   magpie.latencyMs = Math.max(0, Date.now() - startedAt);
 
+  let modelPolicy;
+  try {
+    modelPolicy = readMagpieModelPolicy();
+  } catch (err) {
+    modelPolicy = {
+      enforce: MAGPIE_POLICY_DEFAULT_ENFORCE,
+      models: [],
+      file: MAGPIE_MODELS_FILE,
+      exists: false,
+      error: (err && err.message) || String(err),
+    };
+  }
+
+  let magpieAutostart;
+  try {
+    magpieAutostart = await readMagpieAutostart(opts);
+  } catch (err) {
+    magpieAutostart = {
+      supported: process.platform === 'win32',
+      enabled: false,
+      exeExists: false,
+      command: buildMagpieAutostartCommand(resolveMagpieExePath(opts)),
+    };
+  }
+
   return {
     ok: true,
     ts,
@@ -1324,6 +1974,8 @@ export async function checkSystemHealth(options = {}) {
     },
     magpie,
     gatewayBlocks: { total: totalBlocks, recent: recentBlocks },
+    modelPolicy,
+    magpieAutostart,
   };
 }
 
