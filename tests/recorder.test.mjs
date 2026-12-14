@@ -120,6 +120,22 @@ async function httpPostJson(url, payload) {
   return { status: res.status, contentType: String(res.headers.get('content-type') || ''), body };
 }
 
+/** 原始 HTTP 请求：fetch 不允许覆写 Host，这里用 node:http 精确控制 Host / Origin 头。 */
+function rawHttpRequest({ port, method = 'GET', urlPath = '/', headers = {}, body = undefined }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, headers }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { text += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, body: text, headers: res.headers }));
+    });
+    req.on('error', reject);
+    req.setTimeout(15000, () => req.destroy(new Error('raw HTTP 请求超时')));
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Test 1：静态资源清单与安全边界
 // ---------------------------------------------------------------------------
@@ -2245,5 +2261,244 @@ test('Test 14：run-dsh-watch.ps1 可选参数 -Escalated / -TaskKey 双场景',
     assert.equal(Object.hasOwn(blankMeta, 'taskKey'), false, '全空白 -TaskKey 必须视为未传，不得写入 taskKey');
   } finally {
     rmrf(tempRoot);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Test 15：P2 安全与并发加固
+// 目标：
+//       ① server.mjs 对所有 POST 写请求做 Origin / Host 校验：恶意跨站 Origin（含 null）
+//          与 DNS rebinding Host 一律 403，本地回环 Origin / 无 Origin 本地脚本放行；
+//       ② deleteGatewayBlock 在「读取之后、原子写回之前」被外部 AppendAllText 追加新行时，
+//          必须合并新增行写回，绝不丢失窗口期记录；clearGatewayBlocks 共用串行队列。
+// 铁律：服务端与 core 子进程的 USERPROFILE / HOME 全部指向临时目录，绝不触碰真实 ~/.dsh-runs。
+// ---------------------------------------------------------------------------
+const GATEWAY_MERGE_CHILD_CODE = `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const core = await import(pathToFileURL(process.env.DSH_CORE_FILE).href);
+const runsDir = core.RUNS_DIR;
+assert.equal(path.resolve(runsDir), path.resolve(process.env.DSH_EXPECTED_RUNS_DIR), 'RUNS_DIR 必须隔离到临时目录');
+const blockFile = path.join(runsDir, 'gateway-blocks.jsonl');
+
+const makeBlock = (n) => ({
+  ts: '2026-04-01T00:00:0' + n + '.000Z',
+  kind: 'gateway_blocked',
+  reason: 'reason-' + n,
+  model: 'model-' + n,
+  title: 'title-' + n,
+  provider: 'magpie',
+});
+const writeBlocks = (blocks) => fs.writeFileSync(blockFile, blocks.map((b) => JSON.stringify(b)).join('\\n') + '\\n', 'utf8');
+const readBlocks = () => fs.readFileSync(blockFile, 'utf8')
+  .split(/\\r?\\n/)
+  .filter((line) => line.trim())
+  .map((line) => JSON.parse(line));
+
+// ---- ① 窗口期外部追加 1 行：命中行删除，追加行必须原样保留 ----
+const base = [makeBlock(1), makeBlock(2), makeBlock(3)];
+writeBlocks(base);
+const appendedOne = makeBlock(9);
+let hookCalls = 0;
+let result = core.deleteGatewayBlock({ ts: base[1].ts }, {
+  beforeWrite: () => { hookCalls++; fs.appendFileSync(blockFile, JSON.stringify(appendedOne) + '\\n', 'utf8'); },
+});
+assert.equal(hookCalls, 1, 'beforeWrite 测试钩子必须被调用一次');
+assert.equal(result.status, 200, '窗口期追加场景删除必须返回 200');
+assert.equal(result.body.removed, 1);
+assert.equal(result.body.remaining, 3, 'remaining 必须计入窗口期追加的新行');
+assert.deepEqual(readBlocks().map((b) => b.ts), [base[0].ts, base[2].ts, appendedOne.ts], '保留行在前、追加行在尾部，且不得丢行');
+
+// ---- ② 窗口期一次追加多行（末行无换行）：全部保留，remaining 准确 ----
+const base2 = [makeBlock(4), makeBlock(5)];
+writeBlocks(base2);
+const appendedMany = [makeBlock(6), makeBlock(7)];
+result = core.deleteGatewayBlock({ ts: base2[0].ts }, {
+  beforeWrite: () => { fs.appendFileSync(blockFile, appendedMany.map((b) => JSON.stringify(b)).join('\\n'), 'utf8'); },
+});
+assert.equal(result.status, 200);
+assert.equal(result.body.remaining, 3, '多行追加后 remaining 必须为 3');
+assert.deepEqual(readBlocks().map((b) => b.ts), [base2[1].ts, appendedMany[0].ts, appendedMany[1].ts], '多行追加必须逐行保留');
+
+// ---- ③ 连续删除 + 每次窗口期追加：两次写入之间不留丢行窗口 ----
+writeBlocks([makeBlock(1), makeBlock(2), makeBlock(3), makeBlock(4), makeBlock(5)]);
+const appendedSeq = [];
+for (let i = 0; i < 4; i++) {
+  const target = makeBlock(i + 1);
+  const extra = Object.assign(makeBlock(8), { ts: '2026-04-02T00:00:0' + i + '.000Z', model: 'seq-' + i });
+  appendedSeq.push(extra);
+  result = core.deleteGatewayBlock({ ts: target.ts }, {
+    beforeWrite: () => { fs.appendFileSync(blockFile, JSON.stringify(extra) + '\\n', 'utf8'); },
+  });
+  assert.equal(result.status, 200, '第 ' + (i + 1) + ' 次连续删除必须返回 200');
+  assert.equal(result.body.remaining, 5, '每次删除 +1 追加后总行数必须保持 5');
+}
+assert.deepEqual(
+  readBlocks().map((b) => b.ts),
+  [makeBlock(5).ts, ...appendedSeq.map((b) => b.ts)],
+  '连续删除不得丢失任何窗口期追加行',
+);
+
+// ---- ④ 未命中不得写回、也不得触发写回钩子 ----
+const snapshotBeforeMiss = fs.readFileSync(blockFile, 'utf8');
+result = core.deleteGatewayBlock({ ts: 'no-such-ts' }, { beforeWrite: () => { throw new Error('未命中也写回'); } });
+assert.equal(result.status, 404, '未命中必须返回 404');
+assert.equal(fs.readFileSync(blockFile, 'utf8'), snapshotBeforeMiss, '未命中时文件必须字节级不变');
+
+// ---- ⑤ 清空：与删除共用队列，计数准确且幂等 ----
+const cleared = core.clearGatewayBlocks();
+assert.equal(cleared.status, 200);
+assert.equal(cleared.body.cleared, 5, '清空必须统计到全部 5 行');
+assert.equal(cleared.body.existed, true);
+assert.equal(fs.existsSync(blockFile), false, '清空后文件必须移除');
+assert.equal(core.clearGatewayBlocks().body.cleared, 0, '重复清空必须幂等');
+
+console.log('__RESULT__' + JSON.stringify({ ok: true }));
+`;
+
+test('Test 15：POST Origin/Host 校验与 gateway-blocks 窗口期追加不丢行', async () => {
+  // ---- A. server.mjs 真实 HTTP：恶意 Origin / DNS rebinding 一律 403，本地请求放行 ----
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-recorder-p2-'));
+  const runsDir = path.join(tempRoot, '.dsh-runs');
+  let child = null;
+  try {
+    fs.mkdirSync(runsDir, { recursive: true });
+    const port = await getFreePort();
+    child = spawn(process.execPath, [SERVER_FILE, '--port', String(port)], {
+      cwd: ROOT,
+      env: isolatedEnv(tempRoot),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    await waitForServerReady(child, port);
+
+    const blockFile = path.join(runsDir, 'gateway-blocks.jsonl');
+    const jsonHeaders = { 'Content-Type': 'application/json; charset=utf-8' };
+    let seq = 0;
+    const seedBlock = () => {
+      seq++;
+      const record = {
+        ts: `2026-05-01T00:00:0${seq}.000Z`,
+        kind: 'gateway_blocked',
+        reason: `seed-${seq}`,
+        model: `seed-model-${seq}`,
+        title: `seed-title-${seq}`,
+        provider: 'magpie',
+      };
+      fs.writeFileSync(blockFile, JSON.stringify(record) + '\n', 'utf8');
+      return record;
+    };
+    const deleteVia = (record, headers) => rawHttpRequest({
+      port,
+      method: 'POST',
+      urlPath: '/api/health/blocks/delete',
+      headers: { ...jsonHeaders, ...headers },
+      body: JSON.stringify({ ts: record.ts, model: record.model, title: record.title }),
+    });
+
+    // ① 恶意跨站 Origin：403 且无写副作用
+    const seed1 = seedBlock();
+    const evilOrigin = await deleteVia(seed1, { Origin: 'https://evil.example' });
+    assert.equal(evilOrigin.status, 403, '跨站 Origin 的 POST 必须返回 403');
+    assert.deepEqual(JSON.parse(evilOrigin.body), { error: '禁止跨站写入请求' }, '403 响应体必须为 { error: 禁止跨站写入请求 }');
+    assert.equal(fs.readFileSync(blockFile, 'utf8').includes(seed1.ts), true, '被拒绝的跨站请求不得产生写副作用');
+
+    // ② Origin: null（file:// / 沙箱 iframe 场景）：403
+    const seed2 = seedBlock();
+    const nullOrigin = await rawHttpRequest({
+      port,
+      method: 'POST',
+      urlPath: '/api/health/blocks/clear',
+      headers: { ...jsonHeaders, Origin: 'null' },
+      body: '{}',
+    });
+    assert.equal(nullOrigin.status, 403, 'Origin: null 的清空请求必须返回 403');
+    assert.equal(fs.existsSync(blockFile), true, 'Origin: null 的清空请求不得生效');
+
+    // ③ 校验发生在路由分发前：其他写路由同样被拦
+    const cleanupEvil = await rawHttpRequest({
+      port,
+      method: 'POST',
+      urlPath: '/api/runs/cleanup',
+      headers: { ...jsonHeaders, Origin: 'https://evil.example' },
+      body: JSON.stringify({ mode: 'completed' }),
+    });
+    assert.equal(cleanupEvil.status, 403, '跨站 Origin 打其他写接口同样必须 403');
+
+    // ④ 同源浏览器请求：http://127.0.0.1:<port> 放行
+    const seed3 = seedBlock();
+    const sameOrigin = await deleteVia(seed3, { Origin: `http://127.0.0.1:${port}` });
+    assert.equal(sameOrigin.status, 200, `同源 Origin 必须放行，实际：${sameOrigin.body}`);
+    assert.equal(JSON.parse(sameOrigin.body).removed, 1);
+    assert.equal(fs.readFileSync(blockFile, 'utf8').includes(seed3.ts), false, '同源请求必须真实生效');
+
+    // ⑤ 回环 localhost Origin（忽略大小写）放行
+    const seed4 = seedBlock();
+    const localhostOrigin = await deleteVia(seed4, { Origin: `HTTP://LocalHost:${port}` });
+    assert.equal(localhostOrigin.status, 200, `localhost 回环 Origin 必须放行，实际：${localhostOrigin.body}`);
+
+    // ⑥ 无 Origin 的本地脚本 POST：Host 默认 127.0.0.1:<port> 放行
+    const seed5 = seedBlock();
+    const scriptPost = await deleteVia(seed5, {});
+    assert.equal(scriptPost.status, 200, `无 Origin 的本地脚本 POST 必须放行，实际：${scriptPost.body}`);
+
+    // ⑦ DNS rebinding：无 Origin 但 Host 非本机 → 403
+    const seed6 = seedBlock();
+    const rebind = await deleteVia(seed6, { Host: 'evil.example' });
+    assert.equal(rebind.status, 403, 'Host 非本机必须 403（DNS rebinding 防护）');
+    assert.deepEqual(JSON.parse(rebind.body), { error: '禁止跨站写入请求' });
+    assert.equal(fs.readFileSync(blockFile, 'utf8').includes(seed6.ts), true, 'Host 校验失败不得产生写副作用');
+
+    // ⑧ 无 Origin + 显式本机 Host：放行
+    const seed7 = seedBlock();
+    const explicitHost = await deleteVia(seed7, { Host: `127.0.0.1:${port}` });
+    assert.equal(explicitHost.status, 200, `显式本机 Host 必须放行，实际：${explicitHost.body}`);
+
+    // ⑨ 无 Origin + localhost / IPv6 字面量 Host：同样放行（连接目标仍是 127.0.0.1）
+    const seed8 = seedBlock();
+    const localhostHost = await deleteVia(seed8, { Host: `localhost:${port}` });
+    assert.equal(localhostHost.status, 200, `localhost Host 必须放行，实际：${localhostHost.body}`);
+    const seed9 = seedBlock();
+    const ipv6Host = await deleteVia(seed9, { Host: `[::1]:${port}` });
+    assert.equal(ipv6Host.status, 200, `[::1] Host 必须放行，实际：${ipv6Host.body}`);
+
+    // ⑩ 只读 GET 不受 Origin 校验影响（校验只针对写请求）
+    const readOnly = await rawHttpRequest({ port, method: 'GET', urlPath: '/api/runs', headers: { Origin: 'https://evil.example' } });
+    assert.equal(readOnly.status, 200, '只读 GET 不应被 Origin 校验阻断');
+  } finally {
+    await stopChild(child);
+    rmrf(tempRoot);
+  }
+
+  // ---- B. deleteGatewayBlock：窗口期外部追加不丢行（隔离子进程，绝不误写真实目录）----
+  const mergeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-recorder-merge-'));
+  const mergeRunsDir = path.join(mergeRoot, '.dsh-runs');
+  let mergeChild = null;
+  try {
+    fs.mkdirSync(mergeRunsDir, { recursive: true });
+    mergeChild = spawn(process.execPath, ['--input-type=module', '-e', GATEWAY_MERGE_CHILD_CODE], {
+      cwd: ROOT,
+      env: {
+        ...isolatedEnv(mergeRoot),
+        DSH_CORE_FILE: CORE_FILE,
+        DSH_EXPECTED_RUNS_DIR: mergeRunsDir,
+        DSH_TEMP_ROOT: mergeRoot,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const mergeRes = await collectChild(mergeChild, 60000);
+    assert.equal(
+      mergeRes.code,
+      0,
+      `gateway-blocks 合并子进程失败 code=${mergeRes.code}\nstdout:\n${mergeRes.stdout}\nstderr:\n${mergeRes.stderr}`,
+    );
+    assert.ok(mergeRes.stdout.includes('__RESULT__'), '合并子进程必须完成全部断言');
+  } finally {
+    await stopChild(mergeChild);
+    rmrf(mergeRoot);
   }
 });

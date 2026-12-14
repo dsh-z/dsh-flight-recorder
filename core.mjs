@@ -1424,13 +1424,46 @@ function writeTextAtomic(file, text) {
   }
 }
 
+// ---- gateway-blocks.jsonl 写操作：进程内串行队列 + 窗口期追加合并 ------------------
+// 删除/清空都是「读 → 改 → 原子写回」。同进程内的并发请求由同步 drain 队列串行化；
+// 跨进程（run-dsh-watch.ps1 的 AppendAllText）在读取之后追加的新行，则在写回前按字节
+// 快照比对并合并，避免旧快照覆盖新记录（丢行）。
+const gatewayWriteQueue = [];
+let gatewayWriteDraining = false;
+
+/** 把一次同步写任务放进串行队列执行，返回任务结果（任务内部自行把 IO 异常转成 {status}）。 */
+function runGatewayWriteSerialized(task) {
+  const box = { value: undefined };
+  gatewayWriteQueue.push(() => { box.value = task(); });
+  if (gatewayWriteDraining) return box.value; // 理论不可达：任务全同步，不会重入
+  gatewayWriteDraining = true;
+  try {
+    while (gatewayWriteQueue.length) gatewayWriteQueue.shift()();
+  } catch (err) {
+    gatewayWriteQueue.length = 0; // 异常后丢弃残留任务，避免队列长期卡死
+    throw err;
+  } finally {
+    gatewayWriteDraining = false;
+  }
+  return box.value;
+}
+
+/** 把窗口期外部追加的文本拼回 kept 结果，补齐换行边界（追加内容原样保留在尾部）。 */
+function appendGatewayBlocksTail(base, appended) {
+  if (!appended) return base;
+  if (!base) return appended;
+  const sep = base.endsWith('\n') || appended.startsWith('\n') ? '' : '\n';
+  return base + sep + appended;
+}
+
 /**
  * 删除一条网关拦截记录（按 ts / model / title 精确匹配；至少提供一个字段，多个字段取 AND）。
  * 只移除最新一条匹配行，其余行（含无法解析的历史行）原样保留并原子重写。
  * @param {{ts?: string, model?: string, title?: string}} payload
+ * @param {{beforeWrite?: () => void}} [options] 测试钩子：原子写回前调用，用于注入窗口期外部追加。
  * @returns {{status:number, body:object}}
  */
-export function deleteGatewayBlock(payload = {}) {
+export function deleteGatewayBlock(payload = {}, options = {}) {
   const p = payload && typeof payload === 'object' ? payload : {};
   const ts = String(p.ts == null ? '' : p.ts).trim();
   const model = String(p.model == null ? '' : p.model).trim();
@@ -1438,65 +1471,87 @@ export function deleteGatewayBlock(payload = {}) {
   if (!ts && !model && !title) {
     return { status: 400, body: { ok: false, error: '至少需要提供 ts / model / title 之一' } };
   }
+  const beforeWrite = options && typeof options.beforeWrite === 'function' ? options.beforeWrite : null;
+  return runGatewayWriteSerialized(() => {
+    let snapshot;
+    let text = '';
+    try {
+      if (!fs.existsSync(GATEWAY_BLOCKS_FILE)) {
+        return { status: 404, body: { ok: false, error: '未找到匹配的网关拦截记录' } };
+      }
+      snapshot = fs.readFileSync(GATEWAY_BLOCKS_FILE); // 保留原始字节，供写回前比对窗口期追加
+      text = snapshot.toString('utf8').replace(/^\uFEFF/, '');
+    } catch (err) {
+      return { status: 500, body: { ok: false, error: '读取网关拦截记录失败' } };
+    }
 
-  let text = '';
-  try {
-    if (!fs.existsSync(GATEWAY_BLOCKS_FILE)) {
+    const lines = text.split(/\r?\n/);
+    let hitIndex = -1;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i];
+      if (!line.trim()) continue;
+      let obj = null;
+      try { obj = JSON.parse(line); } catch { obj = null; }
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
+      const hit = (!ts || String(obj.ts || '').trim() === ts)
+        && (!model || String(obj.model || '').trim() === model)
+        && (!title || String(obj.title || '').trim() === title);
+      if (hit) {
+        hitIndex = i;
+        break; // 只删最新一条匹配记录（从文件尾部向前找）
+      }
+    }
+
+    if (hitIndex < 0) {
       return { status: 404, body: { ok: false, error: '未找到匹配的网关拦截记录' } };
     }
-    text = readText(GATEWAY_BLOCKS_FILE);
-  } catch (err) {
-    return { status: 500, body: { ok: false, error: '读取网关拦截记录失败' } };
-  }
 
-  const lines = text.split(/\r?\n/);
-  let hitIndex = -1;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (!line.trim()) continue;
-    let obj = null;
-    try { obj = JSON.parse(line); } catch { obj = null; }
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
-    const hit = (!ts || String(obj.ts || '').trim() === ts)
-      && (!model || String(obj.model || '').trim() === model)
-      && (!title || String(obj.title || '').trim() === title);
-    if (hit) {
-      hitIndex = i;
-      break; // 只删最新一条匹配记录（从文件尾部向前找）
+    const kept = lines.filter((line, index) => index !== hitIndex);
+    let output = kept.join('\n');
+
+    // 测试钩子：模拟跨进程 AppendAllText 恰好落在「读取之后、写回之前」的窗口期。
+    if (beforeWrite) {
+      try { beforeWrite(); } catch { /* 钩子异常不影响删除流程 */ }
     }
-  }
 
-  if (hitIndex < 0) {
-    return { status: 404, body: { ok: false, error: '未找到匹配的网关拦截记录' } };
-  }
+    // 窗口期合并：文件字节变长且前缀未变 → 说明尾部被外部追加，保留新增行一并写回。
+    try {
+      const current = fs.readFileSync(GATEWAY_BLOCKS_FILE);
+      if (current.length > snapshot.length && current.subarray(0, snapshot.length).equals(snapshot)) {
+        output = appendGatewayBlocksTail(output, current.subarray(snapshot.length).toString('utf8'));
+      }
+    } catch { /* 文件被外部删除/读失败：按快照结果写回，保持原有语义 */ }
 
-  const kept = lines.filter((line, index) => index !== hitIndex);
-  try {
-    writeTextAtomic(GATEWAY_BLOCKS_FILE, kept.join('\n'));
-  } catch (err) {
-    return { status: 500, body: { ok: false, error: '写入网关拦截记录失败' } };
-  }
-  const remaining = kept.filter((line) => line.trim()).length;
-  return { status: 200, body: { ok: true, removed: 1, remaining, total: remaining } };
+    try {
+      writeTextAtomic(GATEWAY_BLOCKS_FILE, output);
+    } catch (err) {
+      return { status: 500, body: { ok: false, error: '写入网关拦截记录失败' } };
+    }
+    const remaining = output.split(/\r?\n/).filter((line) => line.trim()).length;
+    return { status: 200, body: { ok: true, removed: 1, remaining, total: remaining } };
+  });
 }
 
 /**
  * 清空网关拦截记录（直接删除 gateway-blocks.jsonl，幂等）。
+ * 与 deleteGatewayBlock 共用同一串行队列，避免「删除写回」与「清空」互相覆盖。
  * @returns {{status:number, body:object}}
  */
 export function clearGatewayBlocks() {
-  let cleared = 0;
-  let existed = false;
-  try {
-    if (fs.existsSync(GATEWAY_BLOCKS_FILE)) {
-      existed = true;
-      cleared = countGatewayBlocks();
-      fs.rmSync(GATEWAY_BLOCKS_FILE, { force: true });
+  return runGatewayWriteSerialized(() => {
+    let cleared = 0;
+    let existed = false;
+    try {
+      if (fs.existsSync(GATEWAY_BLOCKS_FILE)) {
+        existed = true;
+        cleared = countGatewayBlocks();
+        fs.rmSync(GATEWAY_BLOCKS_FILE, { force: true });
+      }
+    } catch (err) {
+      return { status: 500, body: { ok: false, error: '清空网关拦截记录失败' } };
     }
-  } catch (err) {
-    return { status: 500, body: { ok: false, error: '清空网关拦截记录失败' } };
-  }
-  return { status: 200, body: { ok: true, cleared, existed } };
+    return { status: 200, body: { ok: true, cleared, existed } };
+  });
 }
 
 /** Magpie 面板模型策略文件：{ enforce: boolean, models: string[] } */

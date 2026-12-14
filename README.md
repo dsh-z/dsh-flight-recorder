@@ -10,7 +10,7 @@
 | `core.mjs` | 数据与任务控制层（供独立服务端与 Antigravity Sidecar 共用）：运行列表指纹缓存、事件读取、强杀、清理 / 删除 / 项目重命名、`resolvePublicAsset` 安全静态资源解析（目录穿越防护 + MIME 白名单）、`getRunsReadHealth` 与 `checkSystemHealth`（运行目录 + Magpie 网关探测 + 网关拦截记录 + 模型策略 + 开机自启）、网关拦截记录删除 / 清空、`scanJsonl` 逐事件累加 Token 用量与缓存命中率、`computeUsageRates` 派生 `outputTokPerSec` / `totalTokPerSec`；文件变更由 `server.mjs` / Sidecar 按 mtime 热加载，无需重启进程 |
 | `server.mjs` | 零依赖 Node.js HTTP 传输层：复用 `core.mjs`，提供 REST + SSE 接口与静态页面，仅监听 `127.0.0.1` |
 | `package.json` | 零依赖工程清单：`type: module`、`engines.node >= 20`，脚本 `npm start` / `npm test` |
-| `tests/recorder.test.mjs` | `node:test` 零依赖回归测试（14 项）：Test 1–9 覆盖静态资源清单与安全边界、前端 ESM 依赖图与 HTML 一致性、核心数据层隔离闭环、双端路由表一致性、`checkSystemHealth` 容错与假网关、`server.mjs` 真实 HTTP 冒烟、会话绑定与 5 级归类闭环（含 `.dsh-project` 锚点）、Sidecar 单文件打包与接口 CORS 约束、Token 用量聚合与速率计算；**Test 10** 网关拦截记录删除 / 清空、面板模型策略与开机自启（mock 注册表，不碰真实 HKCU）；**Test 11** 项目名规范化自动合并（含迭代后缀）、主目录假项目过滤、子仓库防误吸 + 路由 / 脚本静态契约；**Test 12** `core.mjs` 动态热加载（改写后无需重启进程，pid 不变）；**Test 13** `maxTokens` 截断标记（`final.reason.kind=max-tokens`）与 `escalated` / `taskKey` 透传；**Test 14** `run-dsh-watch.ps1` 新参数 `-Escalated` / `-TaskKey` 的真实双场景（旧调用零新增键、显式传参精确落盘、空白键视为未传、绝不透传给子代理） |
+| `tests/recorder.test.mjs` | `node:test` 零依赖回归测试（15 项）：Test 1–9 覆盖静态资源清单与安全边界、前端 ESM 依赖图与 HTML 一致性、核心数据层隔离闭环、双端路由表一致性、`checkSystemHealth` 容错与假网关、`server.mjs` 真实 HTTP 冒烟、会话绑定与 5 级归类闭环（含 `.dsh-project` 锚点）、Sidecar 单文件打包与接口 CORS 约束、Token 用量聚合与速率计算；**Test 10** 网关拦截记录删除 / 清空、面板模型策略与开机自启（mock 注册表，不碰真实 HKCU）；**Test 11** 项目名规范化自动合并（含迭代后缀）、主目录假项目过滤、子仓库防误吸 + 路由 / 脚本静态契约；**Test 12** `core.mjs` 动态热加载（改写后无需重启进程，pid 不变）；**Test 13** `maxTokens` 截断标记（`final.reason.kind=max-tokens`）与 `escalated` / `taskKey` 透传；**Test 14** `run-dsh-watch.ps1` 新参数 `-Escalated` / `-TaskKey` 的真实双场景（旧调用零新增键、显式传参精确落盘、空白键视为未传、绝不透传给子代理）；**Test 15** P2 安全与并发加固：`server.mjs` 对全部 POST 写请求做 Origin / Host 校验（跨站 Origin、`Origin: null`、DNS rebinding Host 一律 403 `{ error: 禁止跨站写入请求 }` 且无写副作用，回环 `127.0.0.1` / `localhost` / `[::1]` 与无 Origin 的本地脚本放行，只读 GET 不受影响）+ `gateway-blocks.jsonl` 并发追加防丢行（删除「读 → 改 → 原子写回」窗口期被外部追加的行必须合并保留，`clearGatewayBlocks` 与删除共用串行队列） |
 | `scripts/check-watch-ps51.ps1` | Windows PowerShell 5.1 兼容闸门：遍历仓库内全部 `*.ps1`，校验 UTF-8 BOM（前三字节 `EF BB BF`）并用 AST 解析器检查语法；全部通过打印 `[PASS]` 并 `exit 0`，否则逐项 `[FAIL]` 并 `exit 1` |
 | `start-monitor.ps1` | 一键启动服务端（静默后台进程）并用默认浏览器打开看板 |
 | `dsh-launcher.exe` | 原生 GUI 启动器：探测 4399，未监听则静默拉起服务端，再用 Edge 应用窗口打开看板 |
@@ -87,7 +87,7 @@ node .\server.mjs                 # 默认 4399（等价 npm start）
 node .\server.mjs --port 4500     # 指定端口
 $env:PORT=4500; node .\server.mjs # 或用环境变量
 
-npm test                          # 运行 14 项 node:test 回归测试
+npm test                          # 运行 15 项 node:test 回归测试
 ```
 
 | 接口 | 说明 |
@@ -111,6 +111,8 @@ npm test                          # 运行 14 项 node:test 回归测试
 | `POST /api/projects/bind-conversation` | `{ conversationId?, project?, unbind? }`：会话 ↔ 看板绑定持久化到 `conversation-projects.json`，返回 `{ ok, conversationId, project, rawProject, unbound, bindings }`；`project` 为空或 `unbind: true` 即解绑；`conversationId` 缺省时取 `ANTIGRAVITY_CONVERSATION_ID`，缺失 / 非法 / 超 128 字返回 400，`all` 为保留名 |
 | `POST /api/run/delete` | `{ id }`：删除单条非运行中任务的 `.meta.json` 与 `.jsonl`；任务不存在 404，运行中 409 |
 | `POST /api/projects/delete` | `{ project }`：批量删除该项目下非运行中任务，运行中任务一律跳过（返回 `skippedRunning`），无运行中残留时清理别名 |
+
+所有 POST 写接口在路由分发前统一校验来源：带 `Origin` 头时仅放行 `http(s)://127.0.0.1`、`localhost`、`[::1]`（忽略大小写与端口），不带 `Origin` 时校验 `Host` 必须为本机名（防 DNS rebinding），否则返回 403 `{ error: '禁止跨站写入请求' }` 且不产生写副作用；只读 GET 不受影响。
 
 服务仅监听 `127.0.0.1`。停止服务时只结束监听 4399 的进程，避免误杀其他 node：
 

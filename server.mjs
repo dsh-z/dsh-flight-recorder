@@ -83,6 +83,45 @@ async function getCore() {
 /** 独立模式的 preload 占位：页面里的 /preload.js 在浏览器下拿到这一行空实现。 */
 const PRELOAD_STANDALONE = '// standalone mode\n';
 
+// ---- P2 安全：POST 写接口 Origin / Host 校验 -----------------------------------
+// 服务只监听 127.0.0.1，但浏览器里任意站点都能跨站 POST 到本地端口，故所有写请求先验来源：
+//   · 带 Origin 头（浏览器）：仅放行 http(s)://127.0.0.1 / localhost / [::1]，忽略大小写；
+//   · 不带 Origin 头（本地脚本/curl）：检查 Host 头（若存在）必须是本机名，防 DNS rebinding。
+const LOCAL_ORIGIN_PATTERN = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
+const LOCAL_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+/** 取 Host 头的裸主机名（去端口，IPv6 保留方括号）；非法或无法解析返回 ''。 */
+function hostHeaderName(host) {
+  const text = String(host == null ? '' : host).trim().toLowerCase();
+  if (!text) return '';
+  if (text.startsWith('[')) {
+    const end = text.indexOf(']');
+    if (end === -1) return '';
+    const rest = text.slice(end + 1);
+    if (rest && !/^:\d+$/.test(rest)) return '';
+    return text.slice(0, end + 1);
+  }
+  const colon = text.indexOf(':');
+  if (colon === -1) return text;
+  const name = text.slice(0, colon);
+  if (!/^\d+$/.test(text.slice(colon + 1))) return '';
+  return name;
+}
+
+/** POST 写请求来源是否合法：回环 Origin，或无 Origin 且 Host 为本机（无 Host 视为本地脚本）。 */
+function isAllowedLocalPost(req) {
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    const value = Array.isArray(origin) ? origin.join(',') : String(origin);
+    return LOCAL_ORIGIN_PATTERN.test(value.trim());
+  }
+  const host = req.headers.host;
+  if (host === undefined || host === null) return true;
+  const value = Array.isArray(host) ? host.join(',') : String(host);
+  if (!value.trim()) return true;
+  return LOCAL_HOSTNAMES.has(hostHeaderName(value));
+}
+
 function resolvePort(argv) {
   const i = argv.indexOf('--port');
   if (i !== -1 && argv[i + 1]) return Number(argv[i + 1]);
@@ -380,6 +419,13 @@ const server = http.createServer(async (req, res) => {
   const rawUrl = req.url || '/';
   const urlPath = rawUrl.split('?')[0];
   const query = new URLSearchParams(rawUrl.includes('?') ? rawUrl.slice(rawUrl.indexOf('?') + 1) : '');
+  // P2 安全：所有 POST 写请求在路由分发前统一校验来源，拒绝跨站写入与 DNS rebinding。
+  // GET 只读接口不受影响，保持前端/冒烟测试的既有行为。
+  if (req.method === 'POST' && !isAllowedLocalPost(req)) {
+    req.resume(); // 丢弃请求体，保持 keep-alive 连接可复用
+    sendJson(res, 403, { error: '禁止跨站写入请求' });
+    return;
+  }
   let core;
   try {
     // 每个请求先取当前 core 实例（500ms stat 节流 + mtime 变化热加载）。
